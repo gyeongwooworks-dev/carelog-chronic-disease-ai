@@ -1,35 +1,35 @@
-"""RiskRecommendationGraph — LangGraph 기반 위험도 예측 + 맞춤 권고 그래프.
+"""RiskRecommendationGraph — LangGraph-based risk prediction + personalized recommendation graph.
 
-설계 문서: `RAG/LangGraph_마이그레이션_계획.md` 5장 2단계.
+Design doc: `RAG/LangGraph_마이그레이션_계획.md`, chapter 5, stage 2.
 
-노드 흐름:
-    validate_input (필수 데이터 검증 — DB 조회 결과 평가)
-        ├ has_required_data=false → final_missing_info (CTA: 건강 정보 입력)
-        └ true → preprocess (BMI 등 파생 변수 계산)
+Node flow:
+    validate_input (required-data validation — evaluates the DB lookup result)
+        ├ has_required_data=false → final_missing_info (CTA: enter health info)
+        └ true → preprocess (compute derived variables such as BMI)
                     ↓
-                    ml_inference (P1 동기: ml_inference_requests row + RiskPredictor 룰 stub 직접 호출
-                                  미래: Redis 큐 dispatch + 워커 처리)
+                    ml_inference (P1 sync: ml_inference_requests row + direct call to the
+                                  RiskPredictor rule stub. Future: Redis queue dispatch + worker processing)
                     ↓
-                    persist_disease_risk (DiseaseRisk 3 row 누적 — 시계열)
+                    persist_disease_risk (accumulates 3 DiseaseRisk rows — time series)
                     ↓
-                    build_query (위험도 ≥ 50 질환을 diseases[] 필터로 보강)
+                    build_query (augments the diseases[] filter for diseases with risk ≥ 50)
                     ↓
-                    retrieve (source_type=all, diseases[], 챌린지 카탈로그 함께)
+                    retrieve (source_type=all, diseases[], together with the challenge catalog)
                     ↓
-                    generate_recommendation (시스템 프롬프트 — 위험도 결과 + 사용자 데이터 + 권고 + 챌린지)
+                    generate_recommendation (system prompt — risk results + user data + recommendations + challenges)
                     ↓
-                    evaluate (공용 medical_evaluator — Rule R1~R5 + LLM 6기준)
+                    evaluate (shared medical_evaluator — Rule R1-R5 + LLM 6-criteria)
                     ↓
-                    final_ok / generate(재생성) / rewrite_query / final_fallback
+                    final_ok / generate (regenerate) / rewrite_query / final_fallback
 
-특징:
-- ChatRAGGraph 와 동일한 evaluate · retrieve · prefilter·면책 정책 (의료 안전 일관).
-- 매번 DB 자동 fetch (chatbot 후속 질문이 결과를 자연스럽게 활용 — DiseaseRisk 경유).
-- ml_inference_requests 테이블·워커 골격은 3단계 비동기 전환을 위한 선행 인프라.
+Characteristics:
+- Shares the same evaluate / retrieve / prefilter / disclaimer policy as ChatRAGGraph (consistent medical safety).
+- Auto-fetches from the DB on every call (so chatbot follow-up questions naturally pick up the result — via DiseaseRisk).
+- The ml_inference_requests table and worker scaffold are groundwork infrastructure for the future stage-3 async transition.
 
-호출:
+Usage:
     result = await run_risk_recommendation(user_id=..., thread_id=...)
-    # → RiskRecommendationResult dataclass (위험도 3개 + 권고 답변 + 챌린지 + sources)
+    # → RiskRecommendationResult dataclass (3 risk scores + recommendation answer + challenges + sources)
 """
 
 from __future__ import annotations
@@ -90,13 +90,13 @@ from app.services.ml.risk_predictor import (
 _logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────
-# 상수 / 정책
+# Constants / Policy
 # ─────────────────────────────────────────────
 MAX_REVISIONS = 2
-RETRIEVE_TOP_K_MEDICAL = 8  # ChatRAGGraph 와 동일 — 4측면 커버
-RISK_HIGH_THRESHOLD = 50.0  # diseases[] 필터로 retrieve 보강하는 임계 (팀원 CRAG 패턴)
+RETRIEVE_TOP_K_MEDICAL = 8  # same as ChatRAGGraph — covers 4 aspects
+RISK_HIGH_THRESHOLD = 50.0  # threshold for augmenting retrieve with the diseases[] filter (teammate's CRAG pattern)
 
-# 위험도 변화 알림 메시지용 라벨 (persist_disease_risk 에서 사용)
+# Labels for the risk-change notification message (used in persist_disease_risk)
 _DISEASE_LABEL: dict[str, str] = {
     "HYPERTENSION": "고혈압",
     "DIABETES": "당뇨",
@@ -127,18 +127,18 @@ MODEL_VERSION = "risk-graph-v1"
 # State
 # ─────────────────────────────────────────────
 DiseaseLiteral = Literal["diabetes", "hypertension", "dyslipidemia", "general"]
-# DiseaseType.value 와 retrieve 의 diseases 필터 키 매핑 (소문자).
+# Maps DiseaseType.value to retrieve's diseases filter key (lowercase).
 _DISEASE_KEY_MAP: dict[DiseaseType, str] = {
     DiseaseType.DIABETES: "diabetes",
     DiseaseType.HYPERTENSION: "hypertension",
-    DiseaseType.CARDIOVASCULAR: "dyslipidemia",  # 심혈관·이상지질혈증 진료지침 같이 묶음
+    DiseaseType.CARDIOVASCULAR: "dyslipidemia",  # cardiovascular and dyslipidemia guidelines are grouped together
 }
 
 
 class RiskState(TypedDict, total=False):
-    """RiskRecommendationGraph 노드 간 공유 상태."""
+    """Shared state passed between RiskRecommendationGraph nodes."""
 
-    # 입력
+    # Input
     user_id: Any
     thread_id: str
 
@@ -149,7 +149,7 @@ class RiskState(TypedDict, total=False):
     missing_fields: list[str]
 
     # preprocess
-    feature_snapshot: dict[str, Any]  # PredictionInput.snapshot() 결과
+    feature_snapshot: dict[str, Any]  # result of PredictionInput.snapshot()
 
     # ml_inference
     ml_request_ids: list[int]  # ml_inference_requests row ids
@@ -158,7 +158,7 @@ class RiskState(TypedDict, total=False):
     # persist_disease_risk
     disease_risk_row_ids: list[int]
 
-    # retrieve / generate / evaluate (ChatRAGGraph 와 동일 패턴)
+    # retrieve / generate / evaluate (same pattern as ChatRAGGraph)
     retrieval_query: str
     retrieved_diseases: list[str]
     retrieved_docs: list[RetrievedChunk]
@@ -172,8 +172,8 @@ class RiskState(TypedDict, total=False):
     eligible_templates: list[EligibleTemplate]
     safety_notes: str
     recommended_challenges: list[dict[str, Any]]  # [{template_id, priority, reason}, ...]
-    recommended_tips: list[str]  # 생활습관 권고 (LLM 구조화 출력)
-    recommended_diet: list[str]  # 끼니별 식단 제안 (LLM 구조화 출력)
+    recommended_tips: list[str]  # lifestyle recommendations (LLM structured output)
+    recommended_diet: list[str]  # per-meal diet suggestions (LLM structured output)
 
     # final
     final_answer: str
@@ -183,7 +183,7 @@ class RiskState(TypedDict, total=False):
 
 
 # ─────────────────────────────────────────────
-# 결과 타입 (그래프 외부 반환용)
+# Result types (for the graph's external return value)
 # ─────────────────────────────────────────────
 @dataclass(slots=True)
 class PredictionSummary:
@@ -195,35 +195,36 @@ class PredictionSummary:
 
 @dataclass(slots=True)
 class RecommendedChallenge:
-    """프론트 카드용 구조화 추천 챌린지 — LLM 선정(template_id/priority/reason) + 카탈로그 메타(title/category/difficulty) 조인."""
+    """Structured recommended challenge for the frontend card — joins the LLM's selection
+    (template_id/priority/reason) with catalog metadata (title/category/difficulty)."""
 
     template_id: int
     title: str
     category: str
     difficulty: str
     reason: str
-    priority: str | None = None  # "TOP"/"RECOMMENDED"/"OPTIONAL" (LLM 미지정 시 None)
+    priority: str | None = None  # "TOP"/"RECOMMENDED"/"OPTIONAL" (None if not specified by the LLM)
 
 
 @dataclass(slots=True)
 class RiskRecommendationResult:
-    answer: str  # 권고·챌린지 추천 본문 (LLM 생성)
+    answer: str  # recommendation/challenge-suggestion body text (LLM-generated)
     predictions: list[PredictionSummary] = field(default_factory=list)
     sources: list[RetrievedChunk] = field(default_factory=list)
-    tips: list[str] = field(default_factory=list)  # 생활습관 권고 (구조화 칩)
-    diet: list[str] = field(default_factory=list)  # 끼니별 식단 제안 (구조화 칩)
-    recommended_challenges: list[RecommendedChallenge] = field(default_factory=list)  # 프론트 카드용 구조화 추천
+    tips: list[str] = field(default_factory=list)  # lifestyle recommendations (structured chips)
+    diet: list[str] = field(default_factory=list)  # per-meal diet suggestions (structured chips)
+    recommended_challenges: list[RecommendedChallenge] = field(default_factory=list)  # structured recommendations for frontend cards
     has_required_data: bool = True
     missing_fields: list[str] = field(default_factory=list)
     is_fallback: bool = False
     eval_revision_count: int | None = None
     disclaimer: str = MEDICAL_DISCLAIMER
     model_version: str = MODEL_VERSION
-    feature_snapshot: dict[str, Any] = field(default_factory=dict)  # 캐시 비교 기준 입력 snapshot
+    feature_snapshot: dict[str, Any] = field(default_factory=dict)  # input snapshot used as the cache-comparison basis
 
 
 # ─────────────────────────────────────────────
-# OpenAI 클라이언트 / 유틸 (ChatRAGGraph 와 동일 패턴)
+# OpenAI client / utils (same pattern as ChatRAGGraph)
 # ─────────────────────────────────────────────
 _client: AsyncOpenAI | None = None
 
@@ -247,7 +248,7 @@ def _safe_err_repr(e: BaseException) -> str:
 
 
 def _timed_node(func: Callable[[RiskState], Awaitable[dict[str, Any]]]) -> Any:
-    """ChatRAGGraph 와 동일 패턴 — 노드별 timing 로그."""
+    """Same pattern as ChatRAGGraph — logs per-node timing."""
 
     @functools.wraps(func)
     async def wrapper(state: RiskState) -> dict[str, Any]:
@@ -261,13 +262,13 @@ def _timed_node(func: Callable[[RiskState], Awaitable[dict[str, Any]]]) -> Any:
 
 
 # ─────────────────────────────────────────────
-# 노드 1: validate_input (DB 자동 fetch + 필수 데이터 검증)
+# Node 1: validate_input (auto-fetch from DB + required-data validation)
 # ─────────────────────────────────────────────
 async def validate_input(state: RiskState) -> dict[str, Any]:
-    """사용자 건강 정보를 DB 에서 자동 fetch 하고 필수 필드 검증.
+    """Auto-fetch the user's health info from the DB and validate required fields.
 
-    최소 요구: UserHealthInfo 의 height_cm + weight_kg (BMI 계산용).
-    추가로 측정값(혈압/혈당)이 있으면 더 정교한 위험도 산출.
+    Minimum requirement: UserHealthInfo's height_cm + weight_kg (for BMI calculation).
+    If measurements (blood pressure/blood glucose) are also available, risk is computed more precisely.
     """
     user_id = state.get("user_id")
     if not user_id:
@@ -282,7 +283,7 @@ async def validate_input(state: RiskState) -> dict[str, Any]:
             "missing_fields": ["height_cm", "weight_kg"],
         }
 
-    # 각 record_type 별 최근 1건 (ChatRAGGraph 의 fetch_health_data 와 같은 패턴)
+    # Most recent 1 record per record_type (same pattern as ChatRAGGraph's fetch_health_data)
     recent: dict[str, dict[str, Any]] = {}
     for rt in RecordType:
         rec = (
@@ -358,21 +359,22 @@ async def final_missing_info(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 2: preprocess (파생 변수)
+# Node 2: preprocess (derived variables)
 # ─────────────────────────────────────────────
 def _to_dec(v: float | None) -> Decimal | None:
     return Decimal(str(v)) if v is not None else None
 
 
 def _is_frequent_alcohol_freq(alcohol_freq_y: int | None) -> bool:
-    """KNHANES BD1_11 코드(1=거의매일…7=전혀안함, -1=모름)로 잦은 음주(주 1회 이상) 여부."""
+    """Whether drinking is frequent (>=1x/week) per the KNHANES BD1_11 code
+    (1=almost daily...7=never, -1=unknown)."""
     if alcohol_freq_y is None or alcohol_freq_y <= 0:
         return False
     return 1 <= alcohol_freq_y <= 3
 
 
 def _family_history_labels(profile: dict[str, Any]) -> list[str]:
-    """가족력 코드(1=있음)를 표시용 라벨 목록으로. (-1=모름/0=없음 은 제외)"""
+    """Convert family-history codes (1=present) into a list of display labels. (-1=unknown/0=absent are excluded)"""
     labels: list[str] = []
     if profile.get("family_dm") == 1:
         labels.append("당뇨")
@@ -384,11 +386,11 @@ def _family_history_labels(profile: dict[str, Any]) -> list[str]:
 
 
 async def preprocess(state: RiskState) -> dict[str, Any]:
-    """프로필 + 최근 측정값을 PredictionInput 호환 dict 로 정리."""
+    """Consolidate the profile + recent measurements into a PredictionInput-compatible dict."""
     profile = state.get("profile") or {}
     recent = state.get("recent_records") or {}
-    # 혈압: BLOOD_PRESSURE 의 primary=수축기, secondary=이완기 (인덱싱 시 약속).
-    # 프로필(UserHealthInfo)에 값이 없으면 최근 측정값(HealthRecord)으로 보완.
+    # Blood pressure: BLOOD_PRESSURE's primary=systolic, secondary=diastolic (indexing convention).
+    # If the profile (UserHealthInfo) has no value, fall back to the recent measurement (HealthRecord).
     bp = recent.get("BLOOD_PRESSURE", {})
     glu = recent.get("BLOOD_GLUCOSE", {})
 
@@ -432,10 +434,10 @@ async def preprocess(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 3: ml_inference
-#   - sync 모드(RISK_INFERENCE_ASYNC=False, 기본): 노드 안에서 RiskPredictor 직접 호출(P1).
-#   - async 모드(True): ml_inference_requests row(PENDING) + Redis 큐 push → risk-worker 가
-#     처리 → 노드는 결과 row 를 폴링. 타임아웃/실패 시 인라인 룰 폴백.
+# Node 3: ml_inference
+#   - sync mode (RISK_INFERENCE_ASYNC=False, default): calls RiskPredictor directly inside the node (P1).
+#   - async mode (True): creates an ml_inference_requests row (PENDING) + pushes to the Redis queue →
+#     the risk-worker processes it → the node polls the result row. Falls back to an inline rule on timeout/failure.
 # ─────────────────────────────────────────────
 _predictor = RiskPredictor()
 
@@ -487,14 +489,14 @@ def _output_to_result(output: PredictionOutput) -> dict[str, Any]:
 
 
 async def ml_inference(state: RiskState) -> dict[str, Any]:
-    """3개 질환(당뇨/고혈압/심혈관) 위험도 산출. dispatch 모드는 RISK_INFERENCE_ASYNC 로 분기."""
+    """Compute risk for 3 conditions (diabetes/hypertension/cardiovascular). Dispatch mode branches on RISK_INFERENCE_ASYNC."""
     if config.RISK_INFERENCE_ASYNC:
         return await _ml_inference_async(state)
     return await _ml_inference_sync(state)
 
 
 async def _ml_inference_sync(state: RiskState) -> dict[str, Any]:
-    """P1 동기: 노드 안에서 RiskPredictor 직접 호출 + ml_inference_requests row 채움."""
+    """P1 sync: calls RiskPredictor directly inside the node + fills in the ml_inference_requests row."""
     user_id = state.get("user_id")
     thread_id = state.get("thread_id")
     snapshot = state.get("feature_snapshot") or {}
@@ -532,13 +534,13 @@ async def _ml_inference_sync(state: RiskState) -> dict[str, Any]:
             request.error_message = _safe_err_repr(e)
             request.completed_at = datetime.now(tz=UTC)
             await request.save()
-            # 부분 실패 — 해당 질환만 skip, 다른 질환 계속
+            # Partial failure — skip only this disease, continue with the others
 
     return {"ml_request_ids": request_ids, "predictions": predictions}
 
 
 async def _await_inference_result(request_id: int, deadline: float) -> dict[str, Any] | None:
-    """워커가 채운 결과 row 를 폴링. SUCCESS면 prediction_result, FAILED/타임아웃이면 None."""
+    """Poll the result row filled in by the worker. Returns prediction_result on SUCCESS, None on FAILED/timeout."""
     loop = asyncio.get_running_loop()
     while loop.time() < deadline:
         row = await MLInferenceRequest.filter(id=request_id).first()
@@ -552,9 +554,9 @@ async def _await_inference_result(request_id: int, deadline: float) -> dict[str,
 
 
 async def _ml_inference_async(state: RiskState) -> dict[str, Any]:
-    """비동기: PENDING row + Redis 큐 push → risk-worker 처리 → 결과 폴링.
+    """Async: PENDING row + push to the Redis queue → risk-worker processes it → poll for the result.
 
-    타임아웃/실패/큐 장애 시 인라인 룰 폴백(RuleBasedRiskCalculator)으로 graceful degrade.
+    Gracefully degrades to an inline rule fallback (RuleBasedRiskCalculator) on timeout/failure/queue outage.
     """
     user_id = state.get("user_id")
     thread_id = state.get("thread_id")
@@ -563,7 +565,7 @@ async def _ml_inference_async(state: RiskState) -> dict[str, Any]:
     request_ids: list[int] = []
     predictions: list[dict[str, Any]] = []
 
-    # 1) 질환별 PENDING row 생성 + 큐 push
+    # 1) Create a PENDING row per disease + push to the queue
     dispatched: list[tuple[int, DiseaseType, PredictionInput]] = []
     for dt in _RISK_DISEASES:
         payload = _build_prediction_input(dt, snapshot)
@@ -590,7 +592,7 @@ async def _ml_inference_async(state: RiskState) -> dict[str, Any]:
             )
         dispatched.append((request.id, dt, payload))
 
-    # 2) 결과 폴링 (질환 3종 공유 deadline — 워커가 직렬 처리해도 총 대기 ≤ 타임아웃)
+    # 2) Poll for results (all 3 diseases share one deadline — total wait stays <= timeout even if the worker processes serially)
     deadline = asyncio.get_running_loop().time() + config.RISK_INFERENCE_POLL_TIMEOUT
     for request_id, dt, payload in dispatched:
         result_dict = await _await_inference_result(request_id, deadline)
@@ -605,21 +607,22 @@ async def _ml_inference_async(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 4: persist_disease_risk (DiseaseRisk 이력 누적 저장)
+# Node 4: persist_disease_risk (accumulate DiseaseRisk history)
 # ─────────────────────────────────────────────
 async def persist_disease_risk(state: RiskState) -> dict[str, Any]:
-    """예측 결과를 DiseaseRisk 테이블에 시계열 row 로 누적.
+    """Accumulate the prediction results as time-series rows in the DiseaseRisk table.
 
-    각 질환별 1 row. guideline_id 는 (disease_type, risk_level) 매칭으로 자동 연결.
-    이후 ChatRAGGraph 의 fetch_health_data 가 자동으로 이 결과를 컨텍스트로 활용.
+    1 row per disease. guideline_id is auto-linked via a (disease_type, risk_level) match.
+    ChatRAGGraph's fetch_health_data later picks up this result as context automatically.
     """
     user_id = state.get("user_id")
     predictions = state.get("predictions") or []
     snapshot = state.get("feature_snapshot") or {}
 
-    # H-3: 같은 호출의 3 disease persist 를 한 트랜잭션으로 묶어 부분 실패 시
-    # row 가 일부만 남는 일관성 깨짐을 차단. (노드 간 gap — ml_inference SUCCESS
-    # 후 그래프 crash 시나리오는 backlog: monitoring 으로 보정 예정.)
+    # H-3: Wrap the 3-disease persist for a single call in one transaction to prevent a
+    # consistency break where only some rows survive a partial failure. (Gap between nodes —
+    # the scenario where the graph crashes right after ml_inference SUCCESS is backlog: to be
+    # addressed via monitoring.)
     valid_preds: list[tuple[dict[str, Any], DiseaseType, RiskLevel]] = []
     for p in predictions:
         try:
@@ -627,9 +630,10 @@ async def persist_disease_risk(state: RiskState) -> dict[str, Any]:
         except (KeyError, ValueError):
             continue
 
-    # 이전 risk_level 을 트랜잭션 외부에서 단일 쿼리로 수집.
-    # 트랜잭션 안에서 읽어도 동일한 결과이나, 예측은 단일 사용자의 순차 흐름이므로
-    # race condition 가능성이 없어 외부에서 미리 읽는 것으로 충분하다.
+    # Collect the previous risk_level with a single query outside the transaction.
+    # Reading inside the transaction would give the same result, but since prediction runs
+    # as a sequential flow for a single user there's no race-condition risk, so reading it
+    # ahead of time outside the transaction is sufficient.
     disease_types = [dt for _, dt, _ in valid_preds]
     all_prev = (
         await DiseaseRisk.filter(user_id=user_id, disease_type__in=disease_types)
@@ -642,12 +646,12 @@ async def persist_disease_risk(state: RiskState) -> dict[str, Any]:
             prev_levels[row.disease_type] = row.risk_level
 
     row_ids: list[int] = []
-    # (row_id, disease_type, prev_level, risk_level) — 트랜잭션 커밋 후 알림 생성용
+    # (row_id, disease_type, prev_level, risk_level) — used to create notifications after the transaction commits
     pending_notifs: list[tuple[int, DiseaseType, RiskLevel, RiskLevel]] = []
 
     async with in_transaction():
         for p, disease_type, risk_level in valid_preds:
-            # guideline 매칭 (없으면 null)
+            # match a guideline (null if none found)
             guideline = await DiseaseRiskGuideline.filter(disease_type=disease_type, risk_level=risk_level).first()
             row = await DiseaseRisk.create(
                 user_id=user_id,
@@ -665,7 +669,7 @@ async def persist_disease_risk(state: RiskState) -> dict[str, Any]:
             if prev_level is not None and prev_level != risk_level:
                 pending_notifs.append((row.id, disease_type, prev_level, risk_level))
 
-    # 트랜잭션 외부에서 알림 생성 — 실패해도 DiseaseRisk 롤백 없음
+    # Create notifications outside the transaction — a failure here does not roll back DiseaseRisk
     for row_id, disease_type, prev_level, risk_level in pending_notifs:
         disease_label = _DISEASE_LABEL.get(disease_type.value, disease_type.value)
         prev_label = _RISK_LABEL.get(prev_level.value, prev_level.value)
@@ -686,14 +690,14 @@ async def persist_disease_risk(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 5: build_query (위험도 ≥ 50 질환을 retrieve 필터로 보강)
+# Node 5: build_query (augment the retrieve filter with diseases with risk >= 50)
 # ─────────────────────────────────────────────
 async def build_query(state: RiskState) -> dict[str, Any]:
-    """위험도 기반 RAG 검색 쿼리·필터 생성.
+    """Build the risk-based RAG search query and filter.
 
-    팀원 CRAG 패턴 (`prediction ≥ 50 → 쿼리 보강`) 재사용.
-    - 고위험 질환 키워드를 쿼리에 명시
-    - retrieve.diseases 필터로 해당 진료지침 우선 매칭
+    Reuses a teammate's CRAG pattern (`prediction >= 50 → augment the query`).
+    - Spells out high-risk disease keywords in the query
+    - Prioritizes matching the relevant clinical guidelines via the retrieve.diseases filter
     """
     predictions = state.get("predictions") or []
     high_risk_keywords: list[str] = []
@@ -716,14 +720,14 @@ async def build_query(state: RiskState) -> dict[str, Any]:
         elif dt == DiseaseType.CARDIOVASCULAR:
             high_risk_keywords.append("이상지질혈증 심혈관 관리")
 
-    # 위험도가 모두 낮으면 일반 생활습관 + 챌린지 추천 컨텍스트.
+    # If all risk scores are low, fall back to a general lifestyle + challenge-recommendation context.
     base_query = "만성질환 예방을 위한 생활습관 관리와 챌린지 추천"
     if high_risk_keywords:
         query = base_query + " — 중점: " + " / ".join(high_risk_keywords)
     else:
         query = base_query
 
-    # 챌린지 적합성 필터 — 안전 제약 + 우선순위 힌트
+    # Challenge eligibility filter — safety constraints + priority hints
     profile = state.get("profile") or {}
     try:
         filter_result = await filter_eligible_templates(predictions, profile)
@@ -742,13 +746,13 @@ async def build_query(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 6: retrieve (source_type=all — 진료지침 + 챌린지 카탈로그 + 서비스 가이드)
+# Node 6: retrieve (source_type=all — clinical guidelines + challenge catalog + service guide)
 # ─────────────────────────────────────────────
 async def retrieve_node(state: RiskState) -> dict[str, Any]:
     query = state.get("retrieval_query") or "만성질환 예방 생활습관"
     diseases = state.get("retrieved_diseases") or []
     try:
-        # 위험도 권고는 진료지침(diseases 필터) + 챌린지 카탈로그 둘 다 필요 → source_type=all.
+        # Risk recommendations need both clinical guidelines (diseases filter) and the challenge catalog → source_type=all.
         result = await retrieve(
             query=query,
             top_k=RETRIEVE_TOP_K_MEDICAL,
@@ -762,7 +766,7 @@ async def retrieve_node(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 7: generate_recommendation
+# Node 7: generate_recommendation
 # ─────────────────────────────────────────────
 _RECOMMENDATION_SYSTEM = """당신은 만성질환(고혈압·당뇨·이상지질혈증) 위험도 평가 결과를 바탕으로
 사용자에게 맞춤 생활습관 권고와 챌린지를 안내하는 한국어 의료 챗봇입니다.
@@ -840,7 +844,7 @@ def _format_user_profile_block(state: RiskState) -> str:
 
 
 def _format_context(docs: list[RetrievedChunk]) -> str:
-    """retrieve 결과를 LLM 입력용 텍스트로 (medical_evaluator.format_context 와 동일 포맷)."""
+    """Render the retrieve result as text for LLM input (same format as medical_evaluator.format_context)."""
     if not docs:
         return "(검색된 컨텍스트가 없습니다.)"
     parts: list[str] = []
@@ -866,9 +870,9 @@ def _format_eligible_templates_block(eligible: list[EligibleTemplate]) -> str:
 
 
 def _extract_json_block(draft: str, tag: str) -> tuple[str, list[Any]]:
-    """draft 에서 `<!--{tag}:[...]-->` 블록 1개를 추출 → (block 제거된 본문, 파싱 리스트).
+    """Extract one `<!--{tag}:[...]-->` block from draft → (body with the block removed, parsed list).
 
-    파싱 실패/미존재 시 ([원본 그대로], []) 를 반환해 본문은 보존한다.
+    On parse failure/absence, returns ([the original unchanged], []) so the body text is preserved.
     """
     import re
 
@@ -887,21 +891,21 @@ def _extract_json_block(draft: str, tag: str) -> tuple[str, list[Any]]:
 
 
 def _parse_recommendation_json(draft: str) -> tuple[str, list[dict[str, Any]]]:
-    """draft 에서 <!--RECS:[...]–-> 블록을 추출하고 clean 본문과 파싱된 목록을 반환."""
+    """Extract the <!--RECS:[...]–-> block from draft and return the clean body plus the parsed list."""
     clean, items = _extract_json_block(draft, "RECS")
     recs = [i for i in items if isinstance(i, dict)]
     return clean, recs
 
 
 def _parse_tips_diet(draft: str) -> tuple[str, list[str], list[str]]:
-    """draft 에서 <!--TIPS:[...]--> / <!--DIET:[...]--> 블록을 추출.
+    """Extract the <!--TIPS:[...]--> / <!--DIET:[...]--> blocks from draft.
 
-    반환: (두 블록이 제거된 본문, tips 문자열 리스트, diet 문자열 리스트).
+    Returns: (body with both blocks removed, list of tip strings, list of diet strings).
     """
-    # 순서 무관 — _extract_json_block 은 re.search 로 태그명 기준 매칭하므로 LLM 출력 순서에 영향받지 않음.
+    # Order-independent — _extract_json_block matches by tag name via re.search, so it's unaffected by the LLM's output order.
     clean, raw_tips = _extract_json_block(draft, "TIPS")
     clean, raw_diet = _extract_json_block(clean, "DIET")
-    # 응답·캐시 비대화 방지: 항목 수(최대 5개)·길이(200자) 상한 (악의/오작동 LLM 출력 가드).
+    # Caps on item count (max 5) and length (200 chars) to prevent bloated responses/cache entries (guards against malicious/malfunctioning LLM output).
     tips = [str(t).strip()[:200] for t in raw_tips if str(t).strip()][:5]
     diet = [str(d).strip()[:200] for d in raw_diet if str(d).strip()][:5]
     return clean, tips, diet
@@ -910,8 +914,8 @@ def _parse_tips_diet(draft: str) -> tuple[str, list[str], list[str]]:
 async def generate_recommendation(state: RiskState) -> dict[str, Any]:
     predictions = state.get("predictions") or []
     docs = state.get("retrieved_docs") or []
-    # H-5: 빈 컨텍스트면 LLM 호출 skip — evaluator R1 가 retrieval_problem 으로
-    # 잡아 rewrite/fallback 라우팅. (ChatRAG 와 동일 정책)
+    # H-5: skip the LLM call if the context is empty — evaluator R1 catches it as a
+    # retrieval_problem and routes to rewrite/fallback. (Same policy as ChatRAG)
     if not docs:
         _logger.info("generate_recommendation skip — retrieved_docs 비어있음 (evaluator R1 위임)")
         return {"draft_answer": ""}
@@ -934,7 +938,7 @@ async def generate_recommendation(state: RiskState) -> dict[str, Any]:
         if allowed_ids
         else ""
     )
-    # 권고 칩(TIPS) + 끼니별 식단 칩(DIET) 구조화 블록도 함께 요청 (본문은 그대로 유지).
+    # Also request structured blocks for recommendation chips (TIPS) + per-meal diet chips (DIET) (body text stays untouched).
     structured_instruction = (
         "\n\n또한 본문에 작성한 핵심 생활습관 권고를 아래 형식으로 짧은 한국어 문장 리스트(3~5개)로 요약해 붙이세요:\n"
         '<!--TIPS:["권고 한 줄", "..."]-->\n'
@@ -969,12 +973,12 @@ async def generate_recommendation(state: RiskState) -> dict[str, Any]:
         _logger.warning("generate_recommendation 실패: %s", _safe_err_repr(e))
         return {"draft_answer": "", "error": _safe_err_repr(e)}
 
-    # JSON 추천 블록 추출 (whitelist 검증 포함)
+    # Extract the JSON recommendation block (includes whitelist validation)
     eligible = state.get("eligible_templates") or []
     allowed_ids = {t.template_id for t in eligible}
     clean_draft, raw_recs = _parse_recommendation_json(draft)
     validated_recs = [r for r in raw_recs if isinstance(r.get("template_id"), int) and r["template_id"] in allowed_ids]
-    # 권고/식단 구조화 블록 추출 (본문에서 제거 — answer 는 평가기 통과본 유지)
+    # Extract the recommendation/diet structured blocks (removed from the body — answer keeps the evaluator-passed version)
     clean_draft, tips, diet = _parse_tips_diet(clean_draft)
 
     return {
@@ -986,11 +990,11 @@ async def generate_recommendation(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드 8: evaluate (공용 medical_evaluator)
+# Node 8: evaluate (shared medical_evaluator)
 # ─────────────────────────────────────────────
 async def evaluate_node(state: RiskState) -> dict[str, Any]:
-    # 위험도 답변은 사용자 데이터 + 위험도 결과 인용을 명시적으로 강제하므로
-    # health_data 블록도 함께 전달 (R5 검사용 — 사용자 실제 수치 인용 여부).
+    # Risk answers explicitly require citing the user's data + risk results, so we also
+    # pass the health_data block (used for the R5 check — whether the user's actual figures were cited).
     health_data = {
         "profile": state.get("profile") or {},
         "recent_records": state.get("recent_records") or {},
@@ -1000,7 +1004,7 @@ async def evaluate_node(state: RiskState) -> dict[str, Any]:
         question="위험도 예측 결과를 바탕으로 사용자에게 맞춤 권고를 제공",
         draft=state.get("draft_answer", ""),
         docs=state.get("retrieved_docs", []),
-        intent="medical_inquiry",  # 위험도 권고는 medical 영역
+        intent="medical_inquiry",  # risk recommendations fall under the medical domain
         has_health_data=has_health_data,
         health_data=health_data if has_health_data else None,
         revision_count=int(state.get("eval_revision_count", 0)),
@@ -1025,15 +1029,15 @@ def decide_after_evaluate(
         return "final_fallback"
     if eval_result == "generation_problem":
         return "generate_recommendation"
-    # retrieval_problem → build_query 재실행 (위험도 기반 쿼리 재구성)
+    # retrieval_problem → re-run build_query (reconstruct the risk-based query)
     return "build_query"
 
 
 # ─────────────────────────────────────────────
-# 노드 9: final_ok / final_fallback
+# Node 9: final_ok / final_fallback
 # ─────────────────────────────────────────────
 async def final_ok(state: RiskState) -> dict[str, Any]:
-    # 챌린지 추천 DB 저장
+    # Save the challenge recommendations to the DB
     recommended = state.get("recommended_challenges") or []
     if recommended:
         user_id = state.get("user_id")
@@ -1069,7 +1073,7 @@ async def final_fallback(state: RiskState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 그래프 컴파일
+# Graph compilation
 # ─────────────────────────────────────────────
 def _build_graph() -> Any:
     g: StateGraph[RiskState] = StateGraph(RiskState)
@@ -1116,8 +1120,8 @@ def _build_graph() -> Any:
 _compiled_graph: Any | None = None
 
 
-def RiskRecommendationGraph() -> Any:  # noqa: N802 — API 계약 명칭 보존
-    """컴파일된 그래프 (lazy singleton)."""
+def RiskRecommendationGraph() -> Any:  # noqa: N802 — preserves the public API contract name
+    """The compiled graph (lazy singleton)."""
     global _compiled_graph
     if _compiled_graph is None:
         _compiled_graph = _build_graph()
@@ -1125,16 +1129,16 @@ def RiskRecommendationGraph() -> Any:  # noqa: N802 — API 계약 명칭 보존
 
 
 # ─────────────────────────────────────────────
-# 공개 진입점
+# Public entry points
 # ─────────────────────────────────────────────
 async def compute_feature_snapshot(user_id: Any) -> dict[str, Any] | None:
-    """그래프를 실행하지 않고 캐시 비교 기준 입력 snapshot 만 산출.
+    """Compute only the input snapshot used as the cache-comparison basis, without running the graph.
 
-    `validate_input`(DB fetch) + `preprocess` 두 노드만 재사용하므로 LLM·ML 호출이 없다.
-    필수 데이터(height/weight)가 없으면 None 을 반환 — 캐시 게이트는 이 경우 그래프 호출로
-    위임해 정상 missing-info 응답 경로를 타게 한다.
+    Reuses only the `validate_input` (DB fetch) + `preprocess` nodes, so there are no LLM/ML calls.
+    Returns None if required data (height/weight) is missing — the cache gate then delegates to a
+    graph call in this case, letting it take the normal missing-info response path.
 
-    그래프 본 실행이 사용하는 snapshot 과 동일 코드 경로라 캐시 키 drift 가 없다.
+    Uses the same code path as the snapshot produced by an actual graph run, so there's no cache-key drift.
     """
     fetch_state: RiskState = {"user_id": user_id}
     fetched = await validate_input(fetch_state)
@@ -1153,11 +1157,11 @@ async def run_risk_recommendation(
     user_id: Any,
     thread_id: str | None = None,
 ) -> RiskRecommendationResult:
-    """RiskRecommendationGraph 1회 실행 → RiskRecommendationResult.
+    """Run RiskRecommendationGraph once → RiskRecommendationResult.
 
     Args:
-        user_id: 인증된 사용자 id (DB 자동 fetch)
-        thread_id: LangGraph thread (선택, ad-hoc 가능)
+        user_id: authenticated user id (auto-fetched from DB)
+        thread_id: LangGraph thread (optional, ad-hoc is fine)
     """
     graph = RiskRecommendationGraph()
     initial: RiskState = {
@@ -1168,8 +1172,8 @@ async def run_risk_recommendation(
     try:
         final_state: RiskState = await graph.ainvoke(initial)
     except (DBConnectionError, OperationalError):
-        # DB 연결/조회 장애는 fallback 메시지로 가리지 않고 그대로 전파해
-        # 서비스 레이어가 503(일시 오류)로 명확히 안내하게 한다.
+        # DB connection/lookup failures are propagated as-is rather than masked with the fallback
+        # message, so the service layer can clearly surface a 503 (transient error).
         raise
     except Exception as e:  # noqa: BLE001
         _logger.error("RiskRecommendationGraph 실행 실패: %s", _safe_err_repr(e))
@@ -1182,10 +1186,10 @@ async def run_risk_recommendation(
 
 
 def _join_recommended_challenges(final_state: RiskState) -> list[RecommendedChallenge]:
-    """state.recommended_challenges(template_id/priority/reason) 를 eligible_templates(메타) 와
-    template_id 로 조인해 프론트 카드용 구조화 목록 생성.
+    """Join state.recommended_challenges (template_id/priority/reason) with eligible_templates
+    (metadata) on template_id to build the structured list for the frontend card.
 
-    LLM 미선정이거나 eligible 카탈로그에 없는 id 는 제외 → 비면 빈 리스트.
+    Excludes ids the LLM didn't select or that aren't in the eligible catalog → empty list if none remain.
     """
     recommended = final_state.get("recommended_challenges") or []
     eligible = final_state.get("eligible_templates") or []
@@ -1197,7 +1201,7 @@ def _join_recommended_challenges(final_state: RiskState) -> list[RecommendedChal
         if not isinstance(tid, int):
             continue
         meta = meta_by_id.get(tid)
-        if meta is None:  # 카탈로그에 없는 id (whitelist 외) → 카드 메타 채울 수 없으므로 스킵
+        if meta is None:  # id not in the catalog (outside the whitelist) → can't fill card metadata, skip it
             continue
         items.append(
             RecommendedChallenge(
@@ -1213,7 +1217,7 @@ def _join_recommended_challenges(final_state: RiskState) -> list[RecommendedChal
 
 
 def _state_to_result(final_state: RiskState) -> RiskRecommendationResult:
-    """그래프 누적 최종 state → RiskRecommendationResult 매핑 (sync/stream 공용)."""
+    """Map the graph's accumulated final state → RiskRecommendationResult (shared by sync/stream)."""
     if not final_state.get("has_required_data", True):
         return RiskRecommendationResult(
             answer=MISSING_INFO_MESSAGE,
@@ -1245,8 +1249,8 @@ def _state_to_result(final_state: RiskState) -> RiskRecommendationResult:
     )
 
 
-# 스트리밍(SSE) 단계 라벨 — astream_events on_chain_start 진입 시 사용자 노출 노드만.
-# (preprocess/build_query/persist_disease_risk/final_* 등 내부·종료 노드는 스킵.)
+# Streaming (SSE) stage labels — only for user-facing nodes at astream_events on_chain_start.
+# (Internal/terminal nodes such as preprocess/build_query/persist_disease_risk/final_* are skipped.)
 STAGE_LABELS: dict[str, str] = {
     "validate_input": "건강 정보를 확인하고 있어요...",
     "ml_inference": "위험도를 예측하고 있어요...",
@@ -1260,16 +1264,18 @@ async def run_risk_recommendation_stream(
     user_id: Any,
     thread_id: str | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
-    """RiskRecommendationGraph 스트리밍 실행 — 단계 이벤트 yield 후 최종 결과 yield.
+    """Run RiskRecommendationGraph in streaming mode — yields stage events, then yields the final result.
 
-    run_chat_rag_stream 과 동일 패턴: `astream_events(version="v2")` 의 on_chain_start(루트 제외 +
-    STAGE_LABELS 멤버)에서 ("stage", node) 발행, 루트 on_chain_end 의 누적 state 로 ("result", X) 발행.
+    Same pattern as run_chat_rag_stream: emits ("stage", node) on `astream_events(version="v2")`'s
+    on_chain_start (excluding the root, only for STAGE_LABELS members), and emits ("result", X) from
+    the accumulated state at the root's on_chain_end.
 
     Yields:
-        ("stage", node_name: str)            — 그래프 노드 진입 시점
-        ("result", RiskRecommendationResult) — 마지막 1회
+        ("stage", node_name: str)            — when a graph node is entered
+        ("result", RiskRecommendationResult) — exactly once, at the end
 
-    DB 연결/조회 장애는 그대로 전파(서비스 스트림이 error 이벤트로 변환). 그 외 예외는 fallback 결과로 흡수.
+    DB connection/lookup failures propagate as-is (the service stream converts them to an error event).
+    Other exceptions are absorbed into a fallback result.
     """
     graph = RiskRecommendationGraph()
     initial: RiskState = {
@@ -1284,23 +1290,23 @@ async def run_risk_recommendation_stream(
     try:
         async for ev in graph.astream_events(initial, version="v2"):
             event_type = ev["event"]
-            # 루트 그래프 실행 식별 — parent_ids 가 빈 리스트인 on_chain_start 가 최상위.
+            # Identify the root graph run — the on_chain_start with an empty parent_ids list is the top level.
             if event_type == "on_chain_start" and ev.get("parent_ids") == []:
                 root_run_id = ev["run_id"]
                 continue
-            # 노드 진입 → stage 발행 (STAGE_LABELS 에 있는 노드만).
+            # Node entered → emit a stage event (only for nodes in STAGE_LABELS).
             if event_type == "on_chain_start" and ev["name"] in STAGE_LABELS:
                 yield ("stage", ev["name"])
                 continue
-            # 루트 그래프 종료 → 누적 최종 state 확보.
+            # Root graph finished → capture the accumulated final state.
             if event_type == "on_chain_end" and ev["run_id"] == root_run_id:
                 output = ev["data"].get("output")
                 if isinstance(output, dict):
                     final_state = output  # type: ignore[assignment]
     except (DBConnectionError, OperationalError):
-        # DB 장애는 전파 — 서비스가 error 이벤트로 안내.
+        # DB failures propagate — the service surfaces them as an error event.
         raise
-    except Exception as e:  # noqa: BLE001 — 그래프 자체 예외는 안전 fallback
+    except Exception as e:  # noqa: BLE001 — exceptions from the graph itself fall back safely
         _logger.error("RiskRecommendationGraph 스트리밍 실행 실패: %s", _safe_err_repr(e))
         yield ("result", RiskRecommendationResult(answer=FALLBACK_MESSAGE, is_fallback=True))
         return
@@ -1313,7 +1319,7 @@ async def run_risk_recommendation_stream(
     yield ("result", _state_to_result(final_state))
 
 
-# ChatRAGGraph 의 __init__ 과 함께 export
+# Exported alongside ChatRAGGraph's __init__
 __all__ = [
     "MAX_REVISIONS",
     "MEDICAL_DISCLAIMER",
@@ -1331,5 +1337,5 @@ __all__ = [
 ]
 
 
-# ChatRAGGraph 모듈의 _logger json import 충돌 회피 (no-op).
+# Avoids a _logger/json import clash with the ChatRAGGraph module (no-op).
 _ = json

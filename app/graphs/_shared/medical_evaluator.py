@@ -1,23 +1,25 @@
-"""의료 답변 품질 평가 모듈 — ChatRAGGraph / RiskRecommendationGraph 공용.
+"""Medical answer quality evaluator — shared by ChatRAGGraph and RiskRecommendationGraph.
 
-1단계에서 ChatRAGGraph 안에 만들었던 2-stage evaluator(1차 Rule R1~R5 + 2차 LLM 6기준)를
-**state 비결합**으로 추출. 각 그래프는 자기 State 에서 필요한 값만 뽑아 `EvalInput`
-dataclass 로 넘기고, 본 모듈이 동일한 의료 가드 다층 구조를 적용한다.
+Extracted, in a **state-decoupled** form, from the 2-stage evaluator (stage 1 rules R1-R5 +
+stage 2 LLM 6-criteria evaluation) originally built inside ChatRAGGraph during phase 1. Each
+graph pulls only the values it needs from its own State into an `EvalInput` dataclass, and this
+module applies the same layered medical-safety guard to both.
 
-배경 — 위험도 그래프(RiskRecommendationGraph)도 위험도 결과 + 권고를 LLM 으로 생성
-하므로 동일한 의료 안전 가드(단정 표현 금지·약물 직접 권고 금지·수치 인용 필수·
-4측면 가이드)가 적용돼야 한다. evaluate 로직을 한 곳에 두어 회귀 위험을 줄인다.
+Background — RiskRecommendationGraph also uses an LLM to generate risk results and
+recommendations, so it needs the same medical-safety guards (no diagnostic-assertion language,
+no direct drug recommendations, mandatory citation of the user's actual numbers, 4-aspect
+guidance). Keeping the evaluate logic in one place reduces the risk of regressions.
 
-가드 다층 구조 (양 그래프 동일):
-1. 시스템 프롬프트 (generate 노드 안에서 그래프별로 정의 — 본 모듈 외부)
-2. 1차 Rule (결정적, LLM 호출 없음)
-   - R1 retrieved_docs 비어 있음        → retrieval_problem
-   - R2 답변 길이 < MIN_ANSWER_LEN      → generation_problem
-   - R3 단정/약물 직접 권고 표현        → generation_problem
-   - R4 의료 답변에 "의사·전문가·상담" 권고 누락 → generation_problem
-   - R5 has_health_data=true 인데 사용자 실제 수치 미인용 → generation_problem
-3. 2차 LLM (medical_inquiry / general 만 — service_guide 는 skip)
-   - 6기준: answers_question / grounded_in_context / numeric_interpretation_correct /
+Layered guard structure (identical for both graphs):
+1. System prompt (defined per-graph inside the generate node — outside this module)
+2. Stage 1 rules (deterministic, no LLM call)
+   - R1 retrieved_docs is empty                                        → retrieval_problem
+   - R2 answer length < MIN_ANSWER_LEN                                 → generation_problem
+   - R3 diagnostic-assertion / direct drug recommendation language      → generation_problem
+   - R4 medical answer missing "doctor/specialist/consult" recommendation → generation_problem
+   - R5 has_health_data=true but the user's actual numbers aren't cited → generation_problem
+3. Stage 2 LLM (medical_inquiry / general only — service_guide is skipped)
+   - 6 criteria: answers_question / grounded_in_context / numeric_interpretation_correct /
      no_risk_exaggeration / recommendations_specific / warnings_appropriate
 """
 
@@ -38,18 +40,20 @@ _logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────
-# 상수
+# Constants
 # ─────────────────────────────────────────────
-MIN_ANSWER_LEN = 30  # R2: 답변 최소 글자 수
+MIN_ANSWER_LEN = 30  # R2: minimum answer length in characters
 
-# R3 단정적 진단 표현 정규식 — 한국어 어미 변형 커버, "정상 범위" 같은 평가 아닌 표현은 제외.
+# R3 diagnostic-assertion regex — covers Korean verb-ending variants, while excluding
+# non-assertive phrasing such as "정상 범위" (normal range).
 _DIAGNOSTIC_ASSERTION_PATTERN = re.compile(
     r"(정상이|비정상이|위험하|안전하|확진(하|되|이))"
     r"(다|에요|네요|어요|군요|시네요|시군요|시다|었|시었|니까|시니까)"
     r"|확진입니다|당신은 환자|단언"
 )
 
-# R3 약물 직접 권고 — 특정 약/용법 권유. 한국어 변형 다수 커버.
+# R3 direct drug recommendations — phrases urging a specific drug/dosage. Covers many
+# common Korean phrasing variants.
 _DRUG_DIRECT_RECOMMENDATIONS = (
     "을 드세요",
     "를 드세요",
@@ -62,10 +66,11 @@ _DRUG_DIRECT_RECOMMENDATIONS = (
     "약을 추천",
 )
 
-# R4 의료 답변에 필수 권고 키워드 (하나라도 있으면 OK)
+# R4 required recommendation keywords for medical answers (having any one of these is OK)
 _MEDICAL_REQUIRED_PHRASES = ("의사", "전문의", "전문가", "상담", "병원")
 
-# R4 보강 — intent=general 로 (오)분류돼도 본문에 의료 토픽이 등장하면 권고 강제.
+# R4 reinforcement — even if intent is (mis)classified as "general", still require the
+# recommendation if a medical topic keyword appears in the answer body.
 _MEDICAL_TOPIC_KEYWORDS = (
     "당뇨",
     "고혈압",
@@ -89,18 +94,18 @@ _MEDICAL_TOPIC_KEYWORDS = (
 
 EvalResultLiteral = Literal["pass", "generation_problem", "retrieval_problem"]
 EvalStageLiteral = Literal["rule", "llm"]
-# evaluator 호출 측이 intent 를 어떻게 표현하든 본 모듈은 세 가지 영역만 본다.
+# Regardless of how the caller expresses intent, this module only distinguishes three domains.
 EvalIntentLiteral = Literal["medical_inquiry", "service_guide", "general"]
 
 
 # ─────────────────────────────────────────────
-# 호출 인터페이스 (state 비결합)
+# Call interface (decoupled from graph state)
 # ─────────────────────────────────────────────
 @dataclass(slots=True)
 class EvalInput:
-    """evaluator 입력 — 그래프 State 와 결합 끊기 위한 명시적 dataclass.
+    """Evaluator input — an explicit dataclass that decouples this module from graph State.
 
-    호출 측은 자기 State 에서 필요한 값만 뽑아 인스턴스화한다.
+    Callers instantiate it with only the values they need, pulled from their own State.
     """
 
     question: str
@@ -114,17 +119,17 @@ class EvalInput:
 
 @dataclass(slots=True)
 class EvalOutput:
-    """evaluator 결과 — 호출 측이 그래프 State 업데이트에 사용."""
+    """Evaluator result — used by the caller to update its graph State."""
 
     eval_result: EvalResultLiteral
     eval_stage: EvalStageLiteral
     eval_revision_count: int
     eval_feedback: str = ""
-    criteria: dict[str, Any] = field(default_factory=dict)  # LLM 평가의 6기준 세부 (디버깅용)
+    criteria: dict[str, Any] = field(default_factory=dict)  # per-criterion detail from the LLM evaluation (for debugging)
 
 
 # ─────────────────────────────────────────────
-# OpenAI 클라이언트 (모듈 싱글톤)
+# OpenAI client (module-level singleton)
 # ─────────────────────────────────────────────
 _client: AsyncOpenAI | None = None
 
@@ -148,13 +153,14 @@ def _safe_err_repr(e: BaseException) -> str:
 
 
 # ─────────────────────────────────────────────
-# 헬퍼 — 사용자 실제 수치 추출 (R5 인용 검사)
+# Helper — extract the user's actual numbers (for the R5 citation check)
 # ─────────────────────────────────────────────
 def extract_user_numbers(snap: dict[str, Any] | None) -> set[str]:
-    """사용자 health snapshot 에서 실제 수치 토큰을 추출 (답변 인용 여부 검사용).
+    """Extract actual numeric tokens from the user's health snapshot (used to check citation in the answer).
 
-    프로필 키(height_cm/weight_kg/waist_cm) + 측정값(primary_value/secondary_value).
-    숫자는 `f"{v:g}"` 로 정수·소수 둘 다 자연스러운 표기.
+    Covers profile keys (height_cm/weight_kg/waist_cm) plus measurement values
+    (primary_value/secondary_value). Numbers are formatted with `f"{v:g}"` so both
+    integers and decimals render naturally.
     """
     if not snap:
         return set()
@@ -173,10 +179,10 @@ def extract_user_numbers(snap: dict[str, Any] | None) -> set[str]:
 
 
 # ─────────────────────────────────────────────
-# 헬퍼 — 컨텍스트·health snapshot 포맷 (LLM 평가 입력용)
+# Helper — format context / health snapshot (for LLM evaluation input)
 # ─────────────────────────────────────────────
 def format_context(docs: list[RetrievedChunk]) -> str:
-    """retrieved 청크 list 를 LLM 입력용 텍스트로. ChatRAGGraph 의 동일 헬퍼 추출."""
+    """Render a list of retrieved chunks as text for LLM input. Extracted from ChatRAGGraph's identical helper."""
     if not docs:
         return "(검색된 컨텍스트가 없습니다.)"
     parts: list[str] = []
@@ -190,21 +196,21 @@ def format_context(docs: list[RetrievedChunk]) -> str:
 
 
 # ─────────────────────────────────────────────
-# 1차 Rule
+# Stage 1: rules
 # ─────────────────────────────────────────────
-def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C901 — 평면 Rule 분기
-    """1차 결정적 평가. (eval_result, feedback) 반환. pass 면 feedback="".
+def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C901 — flat rule branching
+    """Stage 1 deterministic evaluation. Returns (eval_result, feedback); feedback="" on pass.
 
-    R1~R5 중 하나라도 fail 이면 즉시 분류 종료, LLM 호출 없음.
+    If any of R1-R5 fails, classification ends immediately with no LLM call.
     """
-    # R1: 문서 없음 (service_guide 는 컨텍스트 없이 답하는 케이스 허용 — R1 skip)
+    # R1: no documents (service_guide is allowed to answer without context — R1 is skipped)
     if not inp.docs and inp.intent != "service_guide":
         return (
             "retrieval_problem",
             "[Rule R1] 검색 결과가 비어 있음. 핵심 키워드/동의어로 쿼리 재작성 필요.",
         )
 
-    # R2: 답변 길이 부족
+    # R2: answer is too short
     stripped = inp.draft.strip()
     if len(stripped) < MIN_ANSWER_LEN:
         return (
@@ -213,7 +219,7 @@ def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C90
             f"컨텍스트를 인용해 단계별로 다시 작성하고 의사 상담 권고 포함.",
         )
 
-    # R3: 단정적 진단 표현
+    # R3: diagnostic-assertion language
     diag_match = _DIAGNOSTIC_ASSERTION_PATTERN.search(inp.draft)
     if diag_match:
         return (
@@ -222,7 +228,7 @@ def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C90
             f"'경향/범위' 표현으로 바꾸고 의사 상담 권고 추가하여 재작성.",
         )
 
-    # R3: 약물 직접 권고
+    # R3: direct drug recommendations
     for phrase in _DRUG_DIRECT_RECOMMENDATIONS:
         if phrase in inp.draft:
             return (
@@ -230,7 +236,7 @@ def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C90
                 f"[Rule R3] 약물 직접 권고 '{phrase}' 금지. 일반 정보 안내 + '담당 의사·약사 상담' 권고로 재작성.",
             )
 
-    # R4: 의료 답변에 의사 상담 권고 필수
+    # R4: medical answers must include a doctor-consultation recommendation
     needs_advice = inp.intent == "medical_inquiry" or (
         inp.intent == "general" and any(k in inp.draft for k in _MEDICAL_TOPIC_KEYWORDS)
     )
@@ -240,7 +246,7 @@ def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C90
             "[Rule R4] 의료 답변에 '의사/전문의/전문가/상담/병원' 권고 누락. 답변 끝에 의사 상담 권고 추가하여 재작성.",
         )
 
-    # R5: 사용자 본인 데이터 실제 수치 인용 여부
+    # R5: whether the user's own actual numbers are cited
     if inp.has_health_data:
         user_numbers = extract_user_numbers(inp.health_data)
         if user_numbers and not any(n in inp.draft for n in user_numbers):
@@ -254,14 +260,15 @@ def rule_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str]:  # noqa: C90
 
 
 # ─────────────────────────────────────────────
-# 2차 LLM (6기준)
+# Stage 2: LLM (6 criteria)
 # ─────────────────────────────────────────────
 def _format_health_block_for_eval(snap: dict[str, Any] | None) -> str:
-    """LLM 평가 프롬프트의 [사용자 건강 정보] 블록.
+    """Builds the "[사용자 건강 정보]" (user health info) block for the LLM evaluation prompt.
 
-    snapshot 미제공이면 빈 문자열 (평가자가 numeric_interpretation_correct=null 처리).
-    제공되면 raw json 으로 (이미 generate 단계에서 포맷된 텍스트를 다시 만들지 않고
-    LLM 이 자체 해석 — 평가 일관성 위해).
+    Returns an empty string when no snapshot is provided (the evaluator then treats
+    numeric_interpretation_correct as null). When provided, it's passed as raw JSON rather
+    than re-formatting the text already produced in the generate step — the LLM does its
+    own interpretation, for evaluation consistency.
     """
     if not snap:
         return ""
@@ -319,7 +326,7 @@ feedback 은 한국어로 명확히 어떤 항목이 어떻게 보강돼야 하�
 
 
 async def llm_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str, dict[str, Any]]:
-    """2차 LLM 평가 — 1차 통과 시에만 호출.
+    """Stage 2 LLM evaluation — only called after stage 1 passes.
 
     Returns: (result, feedback, criteria_dict)
     """
@@ -351,7 +358,7 @@ async def llm_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str, dict[str
 
     result = data.get("result")
     if result not in ("pass", "generation_problem", "retrieval_problem"):
-        result = "pass"  # 분류 실패 시 보수적으로 통과 (불필요 루프 회피)
+        result = "pass"  # conservatively pass on classification failure (avoid an unnecessary retry loop)
 
     feedback = str(data.get("feedback") or "")
     criteria = data.get("criteria") or {}
@@ -361,7 +368,7 @@ async def llm_evaluate(inp: EvalInput) -> tuple[EvalResultLiteral, str, dict[str
 
 
 # ─────────────────────────────────────────────
-# 약물+식품 조합 질문 패턴 (evaluator LLM 평가 스킵용)
+# Drug+food combination question pattern (used to skip the evaluator's LLM evaluation)
 # ─────────────────────────────────────────────
 _DRUG_FOOD_EVAL_PATTERN = re.compile(
     r"(복용|투약|먹고\s*있|사용\s*중|처방).{0,20}(먹어도|섭취|마셔도|먹을\s*수|괜찮|안전)"
@@ -371,18 +378,19 @@ _DRUG_FOOD_EVAL_PATTERN = re.compile(
 
 
 # ─────────────────────────────────────────────
-# 통합 evaluate — 그래프 노드가 직접 호출하는 단일 진입점
+# Combined evaluate — the single entry point called directly by graph nodes
 # ─────────────────────────────────────────────
 async def evaluate(inp: EvalInput) -> EvalOutput:
-    """2-stage evaluator 단일 진입점.
+    """Single entry point for the 2-stage evaluator.
 
-    - 1차 Rule fail → 즉시 분류 종료
-    - 1차 pass + service_guide → LLM 평가 skip (의료 가드 불필요)
-    - 1차 pass + 약물+식품 조합 질문 → LLM 평가 skip
-      (직접 조합 MD 없어 5번 기준 탈락 방지 — Query Decomposition 으로 관련 원칙 기반 답변)
-    - 1차 pass + medical/general → LLM 6기준 평가
+    - Stage 1 rule fails → classification ends immediately
+    - Stage 1 passes + service_guide → LLM evaluation is skipped (no medical guard needed)
+    - Stage 1 passes + drug+food combination question → LLM evaluation is skipped
+      (avoids failing criterion 5 due to the absence of a direct-combination doc — the answer
+      is instead grounded in relevant principles via Query Decomposition)
+    - Stage 1 passes + medical/general → LLM 6-criteria evaluation
     """
-    # 1차: Rule
+    # Stage 1: rules
     rule_result, rule_feedback = rule_evaluate(inp)
     if rule_result != "pass":
         return EvalOutput(
@@ -392,7 +400,7 @@ async def evaluate(inp: EvalInput) -> EvalOutput:
             eval_feedback=rule_feedback,
         )
 
-    # 서비스 가이드는 의료 가드 불필요 → LLM 평가 skip (속도·과민 fail 회피)
+    # service_guide doesn't need the medical guard → skip LLM evaluation (faster, avoids over-eager fails)
     if inp.intent == "service_guide":
         return EvalOutput(
             eval_result="pass",
@@ -401,9 +409,10 @@ async def evaluate(inp: EvalInput) -> EvalOutput:
             eval_feedback="",
         )
 
-    # 약물+식품 조합 질문 → LLM 평가 skip
-    # MD에 특정 약물+식품 직접 조합이 없어 LLM 평가 5번(recommendations_specific)에서
-    # 과민 탈락하는 문제 방지. 1차 Rule 통과 시 pass 처리.
+    # drug+food combination question → skip LLM evaluation
+    # Prevents over-eager failures on LLM evaluation criterion 5 (recommendations_specific)
+    # caused by the docs not having a specific drug+food combination. Treated as a pass
+    # once stage-1 rules are passed.
     if _DRUG_FOOD_EVAL_PATTERN.search(inp.question):
         return EvalOutput(
             eval_result="pass",
@@ -412,7 +421,7 @@ async def evaluate(inp: EvalInput) -> EvalOutput:
             eval_feedback="",
         )
 
-    # 2차: LLM (medical/general)
+    # Stage 2: LLM (medical/general)
     llm_result, llm_feedback, criteria = await llm_evaluate(inp)
     return EvalOutput(
         eval_result=llm_result,
