@@ -1,39 +1,39 @@
-"""ChatRAGGraph — LangGraph 기반 동기 챗봇 RAG 그래프.
+"""ChatRAGGraph — LangGraph-based synchronous chatbot RAG graph.
 
-API 계약: `RAG/LangGraph_API계약_chat_v1.md` 의 1단계 (mode=rag).
-설계 문서: `RAG/LangGraph_마이그레이션_계획.md` 5장 1단계.
+API contract: `RAG/LangGraph_API계약_chat_v1.md`, stage 1 (mode=rag).
+Design doc: `RAG/LangGraph_마이그레이션_계획.md`, chapter 5, stage 1.
 
-노드 흐름:
+Node flow:
     classify_intent
         ├── intent=medical_inquiry/service_guide/general
-        └── needs_health_data 분류
+        └── classifies needs_health_data
     decide_after_classify
         ├── needs_health_data=true → fetch_health_data
-        └── 그 외                  → retrieve (일반)
-    fetch_health_data — DB 조회: UserHealthInfo + 최근 HealthRecord + 최근 DiseaseRisk
+        └── otherwise              → retrieve (general)
+    fetch_health_data — DB lookup: UserHealthInfo + latest HealthRecord + latest DiseaseRisk
     decide_after_fetch_health
-        ├── has_data=true  → retrieve (개인화: health snapshot 을 generate 컨텍스트에 주입)
-        └── has_data=false → final_missing_info (입력 페이지 이동 안내)
-    retrieve → generate → evaluate (2-stage: 1차 Rule → 2차 LLM, 3-way 분류 + 카운트 게이트)
-        ├── pass                                            → final_ok            (케이스 1)
-        ├── generation_problem + revision_count<MAX         → generate            (케이스 2: 재생성)
-        ├── retrieval_problem  + revision_count<MAX         → rewrite_query       (케이스 3: 재검색)
-        └── revision_count >= MAX                           → final_fallback      (케이스 4)
+        ├── has_data=true  → retrieve (personalized: injects health snapshot into generate context)
+        └── has_data=false → final_missing_info (prompts user to go to the data-entry page)
+    retrieve → generate → evaluate (2-stage: 1st rule-based → 2nd LLM-based, 3-way classification + revision-count gate)
+        ├── pass                                            → final_ok            (case 1)
+        ├── generation_problem + revision_count<MAX         → generate            (case 2: regenerate)
+        ├── retrieval_problem  + revision_count<MAX         → rewrite_query       (case 3: re-retrieve)
+        └── revision_count >= MAX                           → final_fallback      (case 4)
     rewrite_query
-        └── 원 질문 + 이전 평가 피드백 → 새 검색 쿼리 → retrieve 재진입
+        └── original question + prior eval feedback → new search query → re-enters retrieve
 
-evaluate 내부 (한 노드, 2단계):
-    1차 Rule-based (결정적, LLM 호출 없음)
-        R1. 검색 결과 없음           → retrieval_problem
-        R2. 답변 길이 < 30자          → generation_problem
-        R3. 단정/약물 직접 권고 표현  → generation_problem
-        R4. medical_inquiry 인데 의사 상담 권고 누락 → generation_problem
-    1차 fail → 즉시 분류 종료, LLM 평가 스킵.
-    1차 pass → 2차 LLM-based (6가지 기준):
-        1) 질문 직접 답변  2) 근거 충실성  3) 수치 해석 정확성
-        4) 위험도 과장 여부  5) 권고 구체성  6) 금기/주의 문구 필요성
+Inside evaluate (a single node, two stages):
+    Stage 1, rule-based (deterministic, no LLM call)
+        R1. No retrieval results          → retrieval_problem
+        R2. Answer length < 30 chars       → generation_problem
+        R3. Assertive/direct drug recommendation phrasing → generation_problem
+        R4. medical_inquiry but missing advice to consult a doctor → generation_problem
+    Stage-1 fail → classification ends immediately, LLM evaluation is skipped.
+    Stage-1 pass → stage 2, LLM-based (6 criteria):
+        1) Answers the question directly  2) Grounded in evidence  3) Accurate numeric interpretation
+        4) Whether risk is overstated  5) Specificity of recommendations  6) Need for contraindication/caution notes
 
-상태: `ChatState` TypedDict — user_id/thread_id/original_question/intent/
+State: `ChatState` TypedDict — user_id/thread_id/original_question/intent/
     needs_health_data/missing_fields/health_data/retrieval_query/retrieved_docs/
     draft_answer/eval_result/eval_stage/eval_revision_count/eval_feedback/
     final_answer/sources/is_fallback/action_hint/disclaimer.
@@ -60,7 +60,7 @@ from app.graphs._shared.medical_evaluator import (
     EvalInput,
     EvalResultLiteral,
     EvalStageLiteral,
-    extract_user_numbers,  # noqa: F401 — 외부 호환 (옛 위치 import 보존)
+    extract_user_numbers,  # noqa: F401 — kept for external compatibility (preserves the old import location)
 )
 from app.graphs._shared.medical_evaluator import (
     evaluate as run_evaluator,
@@ -80,25 +80,25 @@ from app.services.ml.retrieval import RetrievedChunk, SourceType, retrieve
 _logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────
-# 상수 / 정책
+# Constants / policy
 # ─────────────────────────────────────────────
-MAX_REVISIONS = 2  # 재검색·재생성 합산 상한 (API 계약 eval_revision_count 0~2)
-RETRIEVE_TOP_K = 7  # 일반/서비스 기본 (5→7: BM25 동의어 미스 보정용 여유 청크)
-# medical_inquiry 는 생활요법·약물·추적·위험도 4측면이 한 번에 잡혀야 답변 완전성↑.
-# 교차 주제(흡연·합병증·신장 등) 질문은 관련 섹션이 3개 이상이므로 8→12 로 확장.
+MAX_REVISIONS = 2  # Combined cap for re-retrieval + regeneration (API contract eval_revision_count 0~2)
+RETRIEVE_TOP_K = 7  # Default for general/service (raised 5→7 for extra chunks to offset BM25 synonym misses)
+# medical_inquiry answers need all 4 facets — lifestyle, medication, follow-up, risk — captured at once for completeness.
+# Cross-topic questions (smoking, complications, kidneys, etc.) span 3+ relevant sections, so expand 8→12.
 RETRIEVE_TOP_K_MEDICAL = 12
-# MIN_ANSWER_LEN 등 evaluator Rule 상수는 app/graphs/_shared/medical_evaluator.py 로 이동.
+# MIN_ANSWER_LEN and other evaluator rule constants have moved to app/graphs/_shared/medical_evaluator.py.
 
 MEDICAL_DISCLAIMER = "본 답변은 의학적 진단을 대체하지 않습니다."
 SERVICE_DISCLAIMER = ""
 GENERAL_DISCLAIMER = MEDICAL_DISCLAIMER
 
 MISSING_INFO_MESSAGE = "개인화된 답변을 드리려면 건강 정보가 필요해요. 건강 정보 입력 페이지로 이동하시겠습니까?"
-# 인사 즉시 응답 — retrieve/generate/evaluate 전부 스킵하여 0.5초 이내 응답.
+# Immediate greeting reply — skips retrieve/generate/evaluate entirely for a <0.5s response.
 GREETING_REPLY = (
     "안녕하세요! 무엇을 도와드릴까요? 건강 관련 질문이나 챗봇·챌린지 사용법이 궁금하시면 편하게 말씀해 주세요."
 )
-# intent 별 fallback 메시지 — 서비스 가이드 답변에 의료 면책이 끼면 어색하므로 분기.
+# Per-intent fallback message — branches because a medical disclaimer feels out of place on a service-guide answer.
 FALLBACK_MEDICAL = (
     "현재 해당 질문에 대해 신뢰할 수 있는 답변을 생성하기 어려워요. "
     "구체적인 의료 사항은 담당 의사 또는 약사와 상담하시기를 권장합니다."
@@ -106,15 +106,16 @@ FALLBACK_MEDICAL = (
 FALLBACK_SERVICE = (
     "찾으시는 기능 안내를 정확히 드리기 어려워요. 잠시 후 다시 시도하시거나 고객 지원/도움말 페이지에서 확인해 주세요."
 )
-# 호환: 기존 import 경로 (`from app.graphs.chat_rag_graph import FALLBACK_MESSAGE`) 유지.
+# Backward compat: keeps the old import path (`from app.graphs.chat_rag_graph import FALLBACK_MESSAGE`) working.
 FALLBACK_MESSAGE = FALLBACK_MEDICAL
 
-# 1차 Rule (R1~R5) 상수·정규식·약물 권고 패턴은 모두 app/graphs/_shared/medical_evaluator.py 로 이동.
+# Stage-1 rule (R1~R5) constants, regexes, and drug-recommendation patterns have all moved to
+# app/graphs/_shared/medical_evaluator.py.
 
-# classify_intent prefilter — 명백한 인사/단답에서 LLM 호출 생략용 보수적 패턴.
-# 매치 조건이 모두 만족할 때만 prefilter 적용 (의료/서비스 키워드 하나라도 있으면 LLM 으로 fallthrough).
-# `좋은\s*아침` 처럼 띄어쓰기 변형까지 커버. 어미 변형(`~이야`/`~이에요`/`~예요`)은
-# 뒤쪽 `[\s가-힣\w!?.,~]*` 가 흡수.
+# classify_intent prefilter — a conservative pattern that skips the LLM call for obvious greetings/short replies.
+# The prefilter only applies when all match conditions are satisfied (any medical/service keyword falls through to the LLM).
+# Also covers spacing variants like `좋은\s*아침`. Ending variations (`~이야`/`~이에요`/`~예요`) are
+# absorbed by the trailing `[\s가-힣\w!?.,~]*`.
 _GREETING_PATTERN = re.compile(
     r"^(안녕|안뇽|하이|hi|hello|반가|반갑|"
     r"좋은\s*(아침|오후|저녁|밤|하루)|"
@@ -125,34 +126,34 @@ _GREETING_PATTERN = re.compile(
     r"[\s가-힣\w!?.,~^]*[?.!~^]?$",
     re.IGNORECASE,
 )
-# prefilter 활성 글자 수 상한 — 길어지면 의도 모호해지므로 LLM 으로.
-# 30자: "좋은 아침이에요 오늘도 잘 부탁드려요" 정도까지 커버.
+# Upper bound on prefilter-eligible length — longer input makes intent ambiguous, so defer to the LLM.
+# 30 chars covers phrases up to roughly "좋은 아침이에요 오늘도 잘 부탁드려요".
 _PREFILTER_MAX_LEN = 30
 
-# 본인 상태 평가 요청 강제 가드 — classify LLM 이 needs_health_data=False 로 잘못
-# 분류해도 명백한 1인칭 상태 질문이면 강제로 true 로 끌어올림 (2차 검수 N1 보호 가드).
-# 예: "나 어때?", "내 상태 어때?", "나는?", "나 괜찮아?", "저는 어때요" — 정규식 매치 시 true.
+# Forced guard for self-status queries — even if the classify LLM mistakenly sets needs_health_data=False,
+# an unambiguous first-person status question forces it back to true (protective guard for stage-2 review, N1).
+# e.g. "나 어때?", "내 상태 어때?", "나는?", "나 괜찮아?", "저는 어때요" — true on regex match.
 #
-# false positive 방지 (보안 리뷰 H-1):
-#   - 단독 명사("건강"/"상태"/"컨디션")는 일반 의료 질문과 구분 안 돼 매치하지 않음.
-#     ("내 건강식단" / "나 건강검진" / "저 건강관리법" 등 일반 질문 false positive 차단)
-#   - 평가 동사/형용사(어때/괜찮/평가/봐줘) 결합 케이스만 본인 상태 평가로 인정.
+# False-positive prevention (security review H-1):
+#   - A bare noun ("건강"/"상태"/"컨디션") alone can't be distinguished from a general medical question, so it doesn't match.
+#     (blocks false positives on general questions like "내 건강식단" / "나 건강검진" / "저 건강관리법")
+#   - Only recognized as a self-status evaluation when combined with an evaluative verb/adjective (어때/괜찮/평가/봐줘).
 _PERSONAL_STATUS_PATTERN = re.compile(
     r"^(나|저|내|제)\s*(는|도|만)?\s*"
-    # 평가 동사·형용사만 허용 — 단독 "건강/상태/컨디션" 명사는 제거
+    # Only evaluative verbs/adjectives allowed — bare "건강/상태/컨디션" nouns are excluded
     r"(어때|어떤가|어떻|괜찮|괜찮은가)"
     r"[\s가-힣\w!?.,~]*[?.!~]?$"
 )
-# "내/제/나의/저의 + 상태/건강/컨디션 + 평가 동사" — 동사 결합 필수.
+# "내/제/나의/저의 + 상태/건강/컨디션 + evaluative verb" — the verb combination is required.
 _PERSONAL_STATUS_NOUN_PATTERN = re.compile(
     r"^(내|제|나의|저의)\s*(상태|건강|건강\s*상태|컨디션)\s+"
     r"(어때|어떤가|어떻|괜찮|평가|봐줘|봐주세요)"
     r"[\s가-힣\w!?.,~]*[?.!~]?$"
 )
-# 단독 1인칭 의문문 — "나는?", "저는?", "내가?" (2글자 이상 1인칭만, M-2: "나?"/"저?" 1글자는 제외).
+# Bare first-person questions — "나는?", "저는?", "내가?" (only 2+ char first-person forms; M-2: single-char "나?"/"저?" excluded).
 _PERSONAL_BARE_PATTERN = re.compile(r"^(나는|저는|내가|제가)\s*\?\s*$")
 
-# 건강 상태 요약 요청 감지 — RAG 없이 DB 데이터 직접 요약 경로로 라우팅.
+# Detects health-status summary requests — routes to a direct DB-data summary path without RAG.
 # "내 건강상태 어때?", "내 건강 알려줘", "제 컨디션 어떤가요?"
 _HEALTH_SUMMARY_PATTERN = re.compile(
     r"^(?:내|제|나의|저의)?\s*(건강|건강\s*상태|컨디션|상태)\s*"
@@ -160,8 +161,8 @@ _HEALTH_SUMMARY_PATTERN = re.compile(
     r"[\s가-힣\w!?.,~]*[?.!~]?$"
 )
 
-# N2 가드: 약품명·의약품 보관/용법 / 병원·진료 안내 → 무조건 medical_inquiry 강제.
-# LLM이 diseases=[] 를 근거로 service_guide 로 오분류하는 케이스를 차단.
+# N2 guard: drug names / medication storage-and-usage or hospital/care-referral questions → always force medical_inquiry.
+# Blocks cases where the LLM misclassifies as service_guide on the grounds that diseases=[].
 _DRUG_KEYWORD_PATTERN = re.compile(
     r"인슐린|스타틴|와파린|메트포르민|티카그렐러|아스피린|"
     r"혈압약|당뇨약|고지혈증약|이뇨제|베타차단제|"
@@ -172,22 +173,22 @@ _HOSPITAL_KEYWORD_PATTERN = re.compile(
     r"어느\s*(병원|과|진료과)|병원\s*(가야|추천|선택)|진료\s*(과|받을|예약)|처방\s*(받을|전)",
 )
 
-# N3 가드: 쿼리 내 인라인 수치 감지 → needs_health_data 강제 False.
-# LLM이 수치가 포함된 쿼리를 "본인 DB 데이터 필요"로 오분류하면
-# fetch_health_data → has_health_data=False → final_missing_info 로 빠지는 문제 차단.
-# 패턴: 의료 수치 단위 또는 위험도 점수 형태 (소수점 포함)
-# 예: "공복혈당 145", "HbA1c 7.8%", "위험도 0.12", "혈압 142/91", "LDL 95 mg/dL"
+# N3 guard: detects inline numeric values in the query → forces needs_health_data to False.
+# Prevents the LLM from misclassifying a query that already contains numbers as "needs the user's own DB data",
+# which would otherwise fall through fetch_health_data → has_health_data=False → final_missing_info.
+# Pattern: medical value units or risk-score-style numbers (decimals included)
+# e.g. "공복혈당 145", "HbA1c 7.8%", "위험도 0.12", "혈압 142/91", "LDL 95 mg/dL"
 _INLINE_NUMERIC_PATTERN = re.compile(
-    r"\d+\.?\d*\s*%"  # 퍼센트 수치 (HbA1c 7.8%, 위험도 12%)
-    r"|\d+\.?\d*\s*(mg/dL|mmHg|kg|cm|kcal)"  # 단위 포함 수치
-    r"|위험도\s*\d+\.?\d*"  # 위험도 점수 (0.12, 0.35 등)
-    r"|혈압\s*\d+/\d+"  # 혈압 수치 (130/85)
-    r"|(공복혈당|혈당|LDL|HDL|중성지방|HbA1c|당화혈색소|콜레스테롤)\s*\d+",  # 검사 항목 + 수치
+    r"\d+\.?\d*\s*%"  # percentage values (HbA1c 7.8%, 위험도 12%)
+    r"|\d+\.?\d*\s*(mg/dL|mmHg|kg|cm|kcal)"  # values with units
+    r"|위험도\s*\d+\.?\d*"  # risk score (0.12, 0.35, etc.)
+    r"|혈압\s*\d+/\d+"  # blood pressure value (130/85)
+    r"|(공복혈당|혈당|LDL|HDL|중성지방|HbA1c|당화혈색소|콜레스테롤)\s*\d+",  # lab item + value
 )
 
 
-# prefilter 확장: 명확한 서비스 질문 패턴 — 길이 무관, 의료 키워드 없으면 LLM 스킵
-# 비밀번호/로그인/회원가입/탈퇴 등 앱 기능 관련 질문
+# Prefilter extension: unambiguous service-question patterns — length-independent, skips the LLM when no medical keyword is present
+# Questions about app features like password/login/sign-up/account deletion
 _SERVICE_PREFILTER_PATTERN = re.compile(
     r"비밀번호\s*(변경|찾기|재설정|초기화|설정|잊|까먹)"
     r"|로그인\s*(방법|이?\s*안|못|문제|오류|에러|안\s*되)"
@@ -199,8 +200,8 @@ _SERVICE_PREFILTER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# N4 가드 패턴: 약물 일반 정보 질문 (부작용·효능·작용기전·복약법 등)
-# 본인 수치·데이터 없이 답할 수 있는 질문 → needs_health_data 강제 False
+# N4 guard pattern: general drug-information questions (side effects, efficacy, mechanism, dosing schedule, etc.)
+# These are answerable without the user's own numbers/data → forces needs_health_data to False
 _DRUG_GENERAL_INFO_PATTERN = re.compile(
     r"부작용|이상반응|근육통|근육통증|횡문근융해|두통|어지럼"
     r"|약\s*(끊|중단|바꿔|바꾸|그냥\s*먹|먹어도\s*되)"
@@ -209,29 +210,29 @@ _DRUG_GENERAL_INFO_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# 소아 관련 질문 감지 패턴 — is_pediatric=True 로 설정해 pediatric_only 섹션 포함 검색
+# Detects pediatric-related questions — sets is_pediatric=True so retrieval includes pediatric_only sections
 _PEDIATRIC_PATTERN = re.compile(
     r"소아|어린이|아이(?!디)|청소년|소년|소녀"
     r"|\d{1,2}\s*세\s*(?:아이|아동|어린|소아|청소년|남아|여아)",
     re.IGNORECASE,
 )
 
-# prefilter 확장: 명백한 개인정보 질문 — 범위 외로 즉시 처리
+# Prefilter extension: unambiguous personal-info questions — handled immediately as out of scope
 _PERSONAL_INFO_PREFILTER_PATTERN = re.compile(
     r"^(내|제|나의|저의)?\s*(이름|나이|생년월일|전화번호|주소|성별)\s*(이\s*뭐야|이\s*뭐에요|뭐야|뭐에요|알아요?\??|알려줘|뭔가요\??|뭐예요\??)\s*\??$",
     re.IGNORECASE,
 )
 
-# ── 코드 기반 분류 패턴 (LLM 판단 대체) ───────────────────────────────────
-# 1인칭 건강 질문 감지 — needs_health_data=True 결정에 사용.
-# "내일"·"내용"·"내과" 등 오탐 방지: (내|제) 뒤에 조사·공백만 허용.
+# ── Code-based classification patterns (replace LLM judgment) ───────────────────────────────────
+# Detects first-person health questions — used to decide needs_health_data=True.
+# Avoids false positives like "내일"/"내용"/"내과": only allows a particle/space after (내|제).
 _FIRST_PERSON_PATTERN = re.compile(
     r"(나|저)(는|도|의|가|에게|한테|를|을|\s|$)"
     r"|(내|제)(가|는|도|의|\s)"
     r"|본인"
 )
 
-# 챌린지 추천 감지 — needs_challenge_catalog=True 결정에 사용.
+# Detects challenge recommendation requests — used to decide needs_challenge_catalog=True.
 _CHALLENGE_CATALOG_PATTERN = re.compile(
     r"(챌린지|운동\s*프로그램|생활습관\s*프로그램).{0,20}(추천|맞는|적합|좋은|어떤|골라|알려)"
     r"|(추천|맞는|적합|어떤).{0,20}(챌린지|운동\s*프로그램)"
@@ -239,7 +240,7 @@ _CHALLENGE_CATALOG_PATTERN = re.compile(
     re.DOTALL,
 )
 
-# 질환 감지 — diseases 결정에 사용.
+# Detects diseases — used to decide diseases.
 _DISEASE_PATTERNS: dict[str, re.Pattern[str]] = {
     "diabetes": re.compile(
         r"당뇨|혈당|HbA1c|당화혈색소|인슐린|저혈당|고혈당|공복혈당|식후혈당"
@@ -252,7 +253,7 @@ _DISEASE_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
 }
 
-# 토픽 감지 — topics 결정에 사용. 순서 무관, 모두 매칭.
+# Detects topics — used to decide topics. Order doesn't matter; all matching patterns apply.
 _TOPIC_PATTERNS: dict[str, re.Pattern[str]] = {
     "medication": re.compile(
         r"약물|약제|약품|복용|처방|부작용|이상반응|보관|용법|용량|혈압약|당뇨약|고지혈증약"
@@ -277,21 +278,21 @@ _TOPIC_PATTERNS: dict[str, re.Pattern[str]] = {
 
 
 def _detect_diseases(question: str) -> list[str]:
-    """질문에서 관련 질환을 코드로 감지."""
+    """Detects relevant diseases in the question via code (pattern matching)."""
     return [d for d, pat in _DISEASE_PATTERNS.items() if pat.search(question)]
 
 
 def _detect_topics(question: str, intent: str) -> list[str]:
-    """질문에서 관련 토픽을 코드로 감지."""
+    """Detects relevant topics in the question via code (pattern matching)."""
     if intent == "general":
         return []
     return [t for t, pat in _TOPIC_PATTERNS.items() if pat.search(question)]
 
 
 def _looks_like_personal_status_question(text: str) -> bool:
-    """LLM 분류 보강 — 명백한 본인 상태 평가 요청 여부 (휴리스틱)."""
+    """Supplements LLM classification — heuristic check for an unambiguous self-status evaluation request."""
     stripped = text.strip()
-    if len(stripped) > 20:  # 너무 길면 의도 다른 키워드 섞일 가능성 → LLM 신뢰
+    if len(stripped) > 20:  # Too long risks other keywords mixing in the intent → defer to the LLM
         return False
     return bool(
         _PERSONAL_STATUS_PATTERN.match(stripped)
@@ -301,8 +302,8 @@ def _looks_like_personal_status_question(text: str) -> bool:
 
 
 IntentLiteral = Literal["medical_inquiry", "service_guide", "general"]
-# EvalResultLiteral / EvalStageLiteral 은 _shared.medical_evaluator 에서 re-export.
-# classify_intent 가 분류해 retrieve.disease 필터로 전달하는 질환 키.
+# EvalResultLiteral / EvalStageLiteral are re-exported from _shared.medical_evaluator.
+# Disease key that classify_intent produces and passes through to the retrieve.disease filter.
 DiseaseLiteral = Literal["diabetes", "hypertension", "dyslipidemia", "general"]
 
 
@@ -310,43 +311,43 @@ DiseaseLiteral = Literal["diabetes", "hypertension", "dyslipidemia", "general"]
 # State
 # ─────────────────────────────────────────────
 class ChatState(TypedDict, total=False):
-    """ChatRAGGraph 의 노드 간 공유 상태."""
+    """Shared state passed between ChatRAGGraph nodes."""
 
-    # 입력
-    # user_id 는 프로젝트 User PK 의 int → UUID 전환 잔여 도메인에 걸쳐 있어 Any.
-    # Tortoise filter 가 실제 컬럼 타입에 맞춰 처리한다.
+    # Input
+    # user_id is typed Any because it spans the project's still-in-progress User PK int → UUID
+    # migration. Tortoise's filter handles it according to the actual column type.
     user_id: Any
     thread_id: str
     original_question: str
 
     # classify_intent
     intent: IntentLiteral
-    # diseases — multi-disease 라우팅 지원. 1개면 단일 질환, 2개면 OR 매치.
-    # 예: "당뇨병 환자의 이상지질혈증" → ["diabetes", "dyslipidemia"]
+    # diseases — supports multi-disease routing. A single entry means one disease; two means an OR match.
+    # e.g. "당뇨병 환자의 이상지질혈증" → ["diabetes", "dyslipidemia"]
     diseases: list[DiseaseLiteral]
-    topics: list[str]  # classify_intent 가 추출한 topic 목록 (retrieve 필터용)
+    topics: list[str]  # Topic list extracted by classify_intent (used as a retrieve filter)
     needs_health_data: bool
-    needs_challenge_catalog: bool  # 챌린지 카탈로그를 함께 검색 (medical+service 혼합)
+    needs_challenge_catalog: bool  # Also search the challenge catalog (mixed medical+service case)
     missing_fields: list[str]
     action_hint: str | None
-    is_greeting: bool  # prefilter hit 신호 — retrieve/generate 모두 스킵하고 final_greeting 으로
-    is_health_summary: bool  # 건강 상태 요약 요청 — RAG 없이 DB 데이터 직접 포매팅
+    is_greeting: bool  # Prefilter-hit signal — skips both retrieve/generate and goes to final_greeting
+    is_health_summary: bool  # Health-status summary request — formats DB data directly, no RAG
 
     # fetch_health_data
     health_data: dict[str, Any] | None
-    # needs_health_data 와 별개: 사용자가 DB 에 의미 있는 건강 데이터를 갖고 있는지.
-    # 분기 매트릭스: needs=true & has=false → MISSING_INFO, needs=true & has=true → 개인화,
-    # needs=false → 일반 RAG (has 무관).
+    # Distinct from needs_health_data: whether the user actually has meaningful health data in the DB.
+    # Branch matrix: needs=true & has=false → MISSING_INFO, needs=true & has=true → personalized,
+    # needs=false → general RAG (has doesn't matter).
     has_health_data: bool
 
     # retrieve
     retrieval_query: str
     retrieved_docs: list[RetrievedChunk]
 
-    # generate / evaluate 루프
+    # generate / evaluate loop
     draft_answer: str
     eval_result: EvalResultLiteral
-    eval_stage: EvalStageLiteral  # 어느 단계(rule/llm)에서 결정됐는지 (디버깅·감사)
+    eval_stage: EvalStageLiteral  # Which stage (rule/llm) made the decision (for debugging/auditing)
     eval_revision_count: int
     eval_feedback: str
 
@@ -359,15 +360,15 @@ class ChatState(TypedDict, total=False):
     confidence: float
 
     error: str | None
-    # 평가 모드 플래그 — True 시 fetch_health_data(DB 조회) 를 건너뛰고 retrieve 로 직행.
-    # ragas_eval.py 에서 ainvoke 호출 시 주입한다.
+    # Evaluation-mode flag — when True, skips fetch_health_data (DB lookup) and goes straight to retrieve.
+    # Injected by ragas_eval.py on the ainvoke call.
     eval_mode: bool
-    # 소아 관련 질문 여부 — True 시 retrieve 에서 pediatric_only 섹션 포함 검색.
+    # Whether the question is pediatric-related — when True, retrieve includes pediatric_only sections.
     is_pediatric: bool
 
 
 # ─────────────────────────────────────────────
-# 결과 타입 (그래프 외부 반환용)
+# Result type (returned to callers outside the graph)
 # ─────────────────────────────────────────────
 @dataclass(slots=True)
 class ChatRAGResult:
@@ -375,7 +376,7 @@ class ChatRAGResult:
     sources: list[RetrievedChunk] = field(default_factory=list)
     intent: IntentLiteral = "general"
     needs_health_data: bool = False
-    has_health_data: bool = False  # 사용자가 DB 에 의미 있는 건강 데이터를 갖고 있는지
+    has_health_data: bool = False  # Whether the user has meaningful health data in the DB
     missing_fields: list[str] = field(default_factory=list)
     action_hint: str | None = None
     is_fallback: bool = False
@@ -386,7 +387,7 @@ class ChatRAGResult:
 
 
 # ─────────────────────────────────────────────
-# OpenAI 클라이언트
+# OpenAI client
 # ─────────────────────────────────────────────
 _client: AsyncOpenAI | None = None
 
@@ -396,8 +397,9 @@ def _get_client() -> AsyncOpenAI:
     if _client is None:
         if not config.OPENAI_API_KEY:
             raise RuntimeError("OPENAI_API_KEY 가 비어 있어 ChatRAGGraph 를 실행할 수 없습니다.")
-        # 운영 안정성: SDK 기본 timeout 600s 는 OpenAI stall 시 FastAPI 워커를 분 단위로
-        # 점유. config 의 짧은 timeout + 짧은 retry 로 그래프가 fallback 노드로 빠지게 함.
+        # Production stability: the SDK's default 600s timeout would tie up a FastAPI worker for
+        # minutes if OpenAI stalls. Use config's shorter timeout + fewer retries so the graph falls
+        # through to the fallback node instead.
         _client = AsyncOpenAI(
             api_key=config.OPENAI_API_KEY,
             timeout=config.OPENAI_REQUEST_TIMEOUT,
@@ -412,13 +414,13 @@ def _safe_err_repr(e: BaseException) -> str:
 
 
 def _timed_node(func: Callable[[ChatState], Awaitable[dict[str, Any]]]) -> Any:
-    """노드 함수 데코레이터 — 시작/종료 시각 + 소요 ms 를 INFO 로 기록.
+    """Node-function decorator — logs start/end time plus elapsed ms at INFO level.
 
-    REPL/로컬 디버깅 시 logging level INFO 이상이면 노드별 소요 시간이 가시화된다.
-    운영에서는 로깅 레벨로 끄면 그대로 비활성.
+    During REPL/local debugging with logging level INFO or above, per-node elapsed time becomes visible.
+    In production it's effectively disabled by turning the log level down.
 
-    return Any: LangGraph `StateGraph.add_node` 의 광범위한 generic union 시그니처와
-    호환되게 하기 위해 wrapper 타입을 Any 로 노출 (정확한 타입 매칭은 라이브러리 내부에서).
+    return Any: the wrapper's type is exposed as Any to stay compatible with LangGraph's broad generic
+    union signature for `StateGraph.add_node` (exact type matching happens inside the library).
     """
 
     @functools.wraps(func)
@@ -434,7 +436,7 @@ def _timed_node(func: Callable[[ChatState], Awaitable[dict[str, Any]]]) -> Any:
 
 
 # ─────────────────────────────────────────────
-# 노드 1: classify_intent
+# Node 1: classify_intent
 # ─────────────────────────────────────────────
 _CLASSIFY_PROMPT = """당신은 만성질환(고혈압·당뇨·이상지질혈증) 생활습관 관리 챗봇의 라우터입니다.
 사용자의 질문을 분석해 아래 JSON 형식으로만 응답하세요. JSON 외 텍스트는 절대 포함하지 마세요.
@@ -516,20 +518,20 @@ true 면 retrieve 가 의료 진료지침과 함께 CHALLENGE_CATALOG 도 함께
 
 
 def _heuristic_prefilter(question: str) -> dict[str, Any] | None:
-    """LLM 호출 없이 즉시 결정 가능한 케이스를 처리.
+    """Handles cases that can be decided immediately without an LLM call.
 
-    3가지 경로:
-      A. 명확한 서비스 기능 질문 (비밀번호/로그인/회원 등) → service_guide 즉시 반환
-      B. 명백한 개인정보 질문 (이름/나이 등) → general(범위 외) 즉시 반환
-      C. 인사·감사·작별 (30자 이내, 의료/서비스 키워드 없음) → general 즉시 반환
+    Three paths:
+      A. Unambiguous service-feature question (password/login/account, etc.) → returns service_guide immediately
+      B. Unambiguous personal-info question (name/age, etc.) → returns general (out of scope) immediately
+      C. Greeting/thanks/farewell (30 chars or fewer, no medical/service keywords) → returns general immediately
 
-    불일치하면 None 을 돌려 LLM 으로 위임.
+    Returns None on no match, deferring to the LLM.
     """
     stripped = question.strip()
 
-    # A. 명확한 서비스 기능 질문 → LLM 없이 service_guide 즉시 반환
-    # 의료 키워드가 없을 때만 (예: "당뇨 환자 비밀번호" 같은 엣지케이스 방지)
-    # is_greeting=False: 인사 응답이 아니라 retrieve/generate 로 실제 답변 생성.
+    # A. Unambiguous service-feature question → returns service_guide immediately, no LLM call
+    # Only when no medical keyword is present (guards against edge cases like "당뇨 환자 비밀번호")
+    # is_greeting=False: this isn't a greeting reply — retrieve/generate still produce a real answer.
     if _SERVICE_PREFILTER_PATTERN.search(stripped):
         has_medical = any(kw.lower() in stripped.lower() for kw in _MEDICAL_TOPIC_KEYWORDS)
         if not has_medical:
@@ -545,7 +547,7 @@ def _heuristic_prefilter(question: str) -> dict[str, Any] | None:
                 "is_greeting": False,
             }
 
-    # B. 인사·감사·작별 (기존 로직 유지) — 개인정보 질문은 classify_intent 상단에서 단일 처리
+    # B. Greeting/thanks/farewell (unchanged logic) — personal-info questions are handled once, at the top of classify_intent
     if len(stripped) > _PREFILTER_MAX_LEN:
         return None
     lowered = stripped.lower()
@@ -571,8 +573,8 @@ def _heuristic_prefilter(question: str) -> dict[str, Any] | None:
 
 
 async def classify_intent(state: ChatState) -> dict[str, Any]:  # noqa: C901
-    # 개인정보 질문 (이름/나이 등) → service_guide 로 라우팅해 service_system.txt 규칙 5 적용.
-    # is_greeting=False 이므로 retrieve/generate 흐름을 타게 됨.
+    # Personal-info questions (name/age, etc.) → route to service_guide so service_system.txt rule 5 applies.
+    # is_greeting=False, so it still flows through retrieve/generate.
     if _PERSONAL_INFO_PREFILTER_PATTERN.match(state["original_question"].strip()):
         _logger.info("classify_intent prefilter PERSONAL_INFO hit: %s", state["original_question"][:30])
         return {
@@ -586,8 +588,8 @@ async def classify_intent(state: ChatState) -> dict[str, Any]:  # noqa: C901
             "is_greeting": False,
         }
 
-    # 보수적 휴리스틱으로 명백한 인사·단답은 LLM 호출 없이 즉시 결정.
-    # is_greeting=True 면 decide_after_classify 가 final_greeting 로 곧장 분기해 retrieve/generate 모두 스킵.
+    # A conservative heuristic resolves unambiguous greetings/short replies immediately, without an LLM call.
+    # When is_greeting=True, decide_after_classify branches straight to final_greeting, skipping both retrieve/generate.
     prefilter = _heuristic_prefilter(state["original_question"])
     if prefilter is not None:
         _logger.info("classify_intent prefilter hit (skip LLM, skip retrieve/generate)")
@@ -619,9 +621,9 @@ async def classify_intent(state: ChatState) -> dict[str, Any]:  # noqa: C901
     if intent not in ("medical_inquiry", "service_guide", "general"):
         intent = "general"
 
-    # N2 가드: 약품명/보관/용법/병원 키워드 → 무조건 medical_inquiry 강제.
-    # LLM 이 diseases=[] 를 근거로 service_guide 로 오분류하는 케이스 사후 교정.
-    # (예: "인슐린 펜 보관 방법", "고혈압인데 어느 병원 가야 하나요")
+    # N2 guard: drug-name/storage/usage/hospital keywords → force medical_inquiry unconditionally.
+    # Corrects cases where the LLM misclassifies as service_guide on the grounds that diseases=[].
+    # (e.g. "인슐린 펜 보관 방법", "고혈압인데 어느 병원 가야 하나요")
     if intent != "medical_inquiry" and (
         _DRUG_KEYWORD_PATTERN.search(state["original_question"])
         or _HOSPITAL_KEYWORD_PATTERN.search(state["original_question"])
@@ -629,23 +631,23 @@ async def classify_intent(state: ChatState) -> dict[str, Any]:  # noqa: C901
         _logger.info("classify_intent N2 guard hit — 약품/병원 질문 강제 medical_inquiry")
         intent = "medical_inquiry"
 
-    # 코드 기반: needs_challenge_catalog — 챌린지/운동 프로그램 추천 키워드로 결정.
+    # Code-based: needs_challenge_catalog — decided by challenge/exercise-program recommendation keywords.
     needs_challenge = bool(_CHALLENGE_CATALOG_PATTERN.search(state["original_question"]))
 
-    # 1인칭 + 챌린지 추천 조합 → 반드시 medical_inquiry.
-    # LLM 이 "챌린지 = 서비스 기능" 으로 service_guide 분류하는 오류를 코드로 보정.
+    # First-person + challenge-recommendation combination → must be medical_inquiry.
+    # Corrects, via code, the LLM's error of classifying "챌린지 = service feature" as service_guide.
     if needs_challenge and bool(_FIRST_PERSON_PATTERN.search(state["original_question"])):
         intent = "medical_inquiry"
 
-    # 코드 기반: needs_health_data — intent=medical_inquiry + 1인칭 표현 조합으로 결정.
-    # LLM 판단 대신 코드로 결정하여 비결정성 제거.
+    # Code-based: needs_health_data — decided by the combination of intent=medical_inquiry + first-person phrasing.
+    # Decided by code rather than LLM judgment to remove non-determinism.
     is_health_summary = bool(_HEALTH_SUMMARY_PATTERN.match(state["original_question"].strip()))
     needs = is_health_summary or (
         intent == "medical_inquiry" and bool(_FIRST_PERSON_PATTERN.search(state["original_question"]))
     )
     missing = ["profile"] if needs else []
 
-    # 코드 기반: diseases · topics — 키워드 패턴으로 결정.
+    # Code-based: diseases / topics — decided by keyword patterns.
     diseases = _detect_diseases(state["original_question"])
     topics = _detect_topics(state["original_question"], intent)
 
@@ -667,40 +669,40 @@ async def classify_intent(state: ChatState) -> dict[str, Any]:  # noqa: C901
 def decide_after_classify(state: ChatState) -> Literal["final_greeting", "fetch_health_data", "retrieve"]:
     if state.get("is_greeting"):
         return "final_greeting"
-    # eval_mode 시 fetch_health_data(DB 조회) 를 건너뛰고 retrieve 로 직행.
-    # needs_health_data=True 여도 평가 환경에선 유저 DB 가 없어 final_missing_info 로
-    # 빠져 컨텍스트 0개가 되는 문제를 방지한다.
+    # In eval_mode, skip fetch_health_data (DB lookup) and go straight to retrieve.
+    # Prevents the case where, even with needs_health_data=True, the eval environment has no user DB,
+    # so it would fall through to final_missing_info and end up with zero context.
     if state.get("eval_mode"):
         return "retrieve"
     return "fetch_health_data" if state.get("needs_health_data") else "retrieve"
 
 
 async def final_greeting(state: ChatState) -> dict[str, Any]:
-    """인사/단답 즉시 응답 노드 — retrieve/generate/evaluate 전부 스킵.
+    """Immediate-reply node for greetings/short replies — skips retrieve/generate/evaluate entirely.
 
-    classify_intent prefilter hit 케이스에서만 진입한다. LLM 호출 0회 + DB 조회 0회 →
-    응답 시간 < 0.5초.
+    Only entered on a classify_intent prefilter hit. Zero LLM calls + zero DB lookups →
+    response time < 0.5s.
     """
     return {
         "final_answer": GREETING_REPLY,
         "sources": [],
         "is_fallback": False,
-        "disclaimer": "",  # 인사 답변엔 의료 면책 불필요
+        "disclaimer": "",  # No medical disclaimer needed for a greeting reply
         "confidence": 1.0,
         "model_version": "chatragraph-v1",
     }
 
 
 # ─────────────────────────────────────────────
-# 노드: fetch_health_data
+# Node: fetch_health_data
 # ─────────────────────────────────────────────
 async def _fetch_user_health_snapshot(user_id: Any) -> dict[str, Any] | None:
-    """사용자의 정적 프로필 + 측정값 type 별 최신 1건 + 질환별 최신 위험도를 일괄 조회.
+    """Fetches, in one pass, the user's static profile + latest measurement per record type + latest risk per disease.
 
     Returns:
-        None: 사용자가 건강 정보를 **한 번도 의미 있게 입력하지 않음** (UserHealthInfo row 가 없거나,
-              row 는 있어도 핵심 필드가 비어 있고 HealthRecord 도 전혀 없는 상태)
-        dict: profile/recent_records/disease_risks 키를 갖는 스냅샷
+        None: the user has **never meaningfully entered health data** (no UserHealthInfo row, or the
+              row exists but its core fields are empty and there's no HealthRecord at all)
+        dict: a snapshot with profile/recent_records/disease_risks keys
     """
     profile = await UserHealthInfo.filter(user_id=user_id).first()
 
@@ -732,7 +734,8 @@ async def _fetch_user_health_snapshot(user_id: Any) -> dict[str, Any] | None:
             "calculated_at": r.calculated_at.isoformat(),
         }
 
-    # has_data 판단: 핵심 프로필 필드(키·체중·허리) 또는 측정값(HealthRecord) 중 하나라도 있어야 인정
+    # has_data determination: counts only if at least one of the core profile fields (height/weight/waist)
+    # or a measurement (HealthRecord) is present
     has_profile_core = profile is not None and (
         profile.height_cm is not None or profile.weight_kg is not None or profile.waist_cm is not None
     )
@@ -769,11 +772,11 @@ async def _fetch_user_health_snapshot(user_id: Any) -> dict[str, Any] | None:
 
 
 async def fetch_health_data(state: ChatState) -> dict[str, Any]:
-    """사용자 건강 정보 조회 — has_health_data 플래그를 채워 분기 매트릭스의 한 축을 결정.
+    """Fetches the user's health data — fills has_health_data, one axis of the branch matrix.
 
-    needs_health_data(질문이 요구하는지) 는 classify 결과 그대로 보존.
-    프론트는 (needs && !has) 일 때만 CTA 를 표시하면 된다.
-    missing_fields/action_hint 는 데이터 부재 시에만 활성 (개인화 답변엔 비움).
+    needs_health_data (whether the question requires it) is preserved exactly as classify produced it.
+    The frontend only needs to show a CTA when (needs && !has).
+    missing_fields/action_hint are only active when data is absent (cleared for personalized answers).
     """
     user_id = state.get("user_id")
     if not user_id:
@@ -785,15 +788,15 @@ async def fetch_health_data(state: ChatState) -> dict[str, Any]:
         return {"health_data": None, "has_health_data": False, "error": _safe_err_repr(e)}
 
     if snapshot is not None:
-        # 데이터 보유 → 개인화 답변 경로. needs_health_data 는 분류 결과 그대로 유지.
-        # missing_fields/action_hint 는 비움 (CTA 표시 안 함).
+        # Data present → personalized-answer path. needs_health_data stays exactly as classified.
+        # missing_fields/action_hint are cleared (no CTA shown).
         return {
             "health_data": snapshot,
             "has_health_data": True,
             "missing_fields": [],
             "action_hint": None,
         }
-    # 데이터 부재 — needs_health_data 와 결합되면 final_missing_info 로.
+    # Data absent — combined with needs_health_data, this leads to final_missing_info.
     return {"health_data": None, "has_health_data": False}
 
 
@@ -819,7 +822,7 @@ async def final_missing_info(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드: final_health_summary
+# Node: final_health_summary
 # ─────────────────────────────────────────────
 _RISK_LEVEL_KO: dict[str, str] = {
     "very_low": "매우 낮음",
@@ -903,7 +906,7 @@ def _format_health_summary(health_data: dict[str, Any]) -> str:
 
 
 async def final_health_summary(state: ChatState) -> dict[str, Any]:
-    """DB 건강 데이터를 직접 포매팅해 반환. RAG/LLM 호출 없음."""
+    """Formats the DB health data directly and returns it. No RAG/LLM calls involved."""
     health_data = state.get("health_data") or {}
     summary = _format_health_summary(health_data)
     return {
@@ -917,7 +920,7 @@ async def final_health_summary(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드: retrieve
+# Node: retrieve
 # ─────────────────────────────────────────────
 def _intent_to_source_type(intent: IntentLiteral) -> SourceType:
     if intent == "medical_inquiry":
@@ -927,16 +930,16 @@ def _intent_to_source_type(intent: IntentLiteral) -> SourceType:
     return "all"
 
 
-# ── Query Decomposition: 약물+식품 조합 질문 분해 ──────────────────────────
-# "OO약 복용 중인데 OO 먹어도 되나요?" 패턴 감지
-# 약물+식품 또는 질환+식품 조합 질문 패턴
+# ── Query decomposition: splitting drug+food combination questions ──────────────────────────
+# Detects the "taking drug X, can I eat food Y?" pattern
+# Pattern for drug+food or disease+food combination questions
 _DRUG_FOOD_PATTERN = re.compile(
     r"(복용|투약|먹고\s*있|사용\s*중|처방).{0,20}(먹어도|섭취|마셔도|먹을\s*수|괜찮|안전)"
     r"|(당뇨|고혈압|이상지질혈증|당뇨병).{0,10}(환자|있는데|있는\s*사람).{0,20}(먹어도|섭취|마셔도|먹을\s*수|괜찮|안전)",
     re.DOTALL,
 )
 
-# Multi-hop 복합 질문 패턴 — 두 가지 이상의 주제가 결합된 질문
+# Multi-hop composite question pattern — questions combining two or more topics
 _MULTI_HOP_PATTERN = re.compile(
     r"(노인|고령|70대|80대).{0,30}(당뇨|혈당|고혈압|혈압|콜레스테롤)"
     r"|(당뇨|고혈압|이상지질혈증).{0,20}(합병증|신장|망막|신경|알부민뇨)"
@@ -974,7 +977,7 @@ JSON 배열로만 응답하세요. 다른 텍스트 절대 포함 금지.
 
 
 async def _decompose_query(question: str, query_type: str = "drug_food") -> list[str]:
-    """질문을 2개 검색 쿼리로 분해. 실패 시 원본 질문 단일 리스트 반환."""
+    """Splits a question into 2 search queries. Returns a single-item list of the original question on failure."""
     try:
         response = await _get_client().chat.completions.create(
             model=config.OPENAI_CHAT_MODEL,
@@ -983,7 +986,7 @@ async def _decompose_query(question: str, query_type: str = "drug_food") -> list
             max_tokens=100,
         )
         text = (response.choices[0].message.content or "").strip()
-        # LLM이 코드펜스나 앞뒤 텍스트를 붙여도 JSON 배열 부분만 추출
+        # Extract just the JSON array even if the LLM wraps it in a code fence or surrounding text
         text = re.sub(r"```json|```", "", text).strip()
         match = re.search(r"\[.*?\]", text, re.DOTALL)
         text = match.group(0) if match else text
@@ -999,25 +1002,26 @@ async def _decompose_query(question: str, query_type: str = "drug_food") -> list
 async def retrieve_node(state: ChatState) -> dict[str, Any]:
     intent: IntentLiteral = state.get("intent", "general")  # type: ignore[assignment]
     source_type = _intent_to_source_type(intent)
-    # multi-disease 라우팅. ChatState 의 diseases: list[DiseaseLiteral] 을 retrieve 의
-    # `disease: str | list[str] | None` 시그니처와 맞추기 위해 list[str] 로 좁힘.
+    # Multi-disease routing. Narrows ChatState's diseases: list[DiseaseLiteral] to list[str] to match
+    # retrieve's `disease: str | list[str] | None` signature.
     diseases: list[str] = [str(d) for d in (state.get("diseases") or [])]
-    # 2개 이상 질환이 감지된 복합 질문은 disease 필터를 해제해 전체 가이드라인을 검색.
-    # 단일 disease 필터가 다른 소스(예: KDA2025 ↔ KSH2026)를 차단하는 문제 방지.
+    # Composite questions with 2+ detected diseases drop the disease filter and search all guidelines.
+    # Prevents a single-disease filter from blocking other sources (e.g. KDA2025 vs. KSH2026).
     if len(diseases) >= 2:
         diseases = []
     query = state.get("retrieval_query") or state["original_question"]
     needs_challenge = bool(state.get("needs_challenge_catalog"))
 
-    # medical 인데 챌린지 추천이 필요하면 source_type=all 로 확장해 진료지침 + CHALLENGE_CATALOG
-    # 둘 다 검색. 단일 source 만 잡혀 우리 서비스에 없는 챌린지를 LLM 이 생성하는 할루시 방지.
+    # If it's medical but a challenge recommendation is needed, expand source_type to "all" so both
+    # clinical guidelines and the CHALLENGE_CATALOG get searched. Prevents the LLM from hallucinating
+    # a challenge that doesn't exist in our service when only a single source is retrieved.
     if source_type == "medical" and needs_challenge:
         source_type = "all"
 
-    # medical 영역은 4측면(목표·생활요법·약물·추적) 동시 커버를 위해 broader top_k.
+    # The medical domain uses a broader top_k to cover all 4 facets at once (goals, lifestyle, medication, follow-up).
     top_k = RETRIEVE_TOP_K_MEDICAL if intent == "medical_inquiry" else RETRIEVE_TOP_K
 
-    # ── Query Decomposition: 약물+식품 / 복합 질문 감지 시 쿼리 분해 후 병합 ──
+    # ── Query decomposition: split then merge queries when a drug+food / composite question is detected ──
     original = state["original_question"]
     is_drug_food = bool(_DRUG_FOOD_PATTERN.search(original))
     is_multi_hop = bool(_MULTI_HOP_PATTERN.search(original)) and not is_drug_food
@@ -1053,7 +1057,7 @@ async def retrieve_node(state: ChatState) -> dict[str, Any]:
                 topics=state.get("topics") or None,
                 include_pediatric=is_pediatric,
             )
-            # RRF 후 동일 section_id 중복 제거: 점수 높은 첫 번째 청크만 유지
+            # After RRF, dedupe chunks sharing the same section_id: keep only the first (highest-scoring) chunk
             seen_ids = set()
             deduped_chunks: list[Any] = []
             for chunk in result.chunks:
@@ -1073,13 +1077,13 @@ async def retrieve_node(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드: generate (health_data 컨텍스트 주입)
+# Node: generate (injects health_data context)
 # ─────────────────────────────────────────────
 def _load_prompt(filename: str) -> str:
-    """app/graphs/prompts/ 에서 프롬프트 텍스트를 로드한다.
+    """Loads prompt text from app/graphs/prompts/.
 
-    프롬프트 수정은 이 파일이 아닌 prompts/*.txt 만 편집하면 된다.
-    git 에서도 프롬프트 변경 이력을 코드와 분리해 추적할 수 있다.
+    Prompt edits only need to touch prompts/*.txt, not this file.
+    This also lets prompt-change history be tracked separately from code in git.
     """
     prompt_path = Path(__file__).parent / "prompts" / filename
     if not prompt_path.exists():
@@ -1093,11 +1097,11 @@ _MEDICAL_SYSTEM = _load_prompt("medical_system.txt")
 _SERVICE_SYSTEM = _load_prompt("service_system.txt")
 
 
-# _format_context 는 _shared.medical_evaluator 에서 import (위 import 블록 참조).
+# _format_context is imported from _shared.medical_evaluator (see the import block above).
 
 
-def _format_profile_block(profile: dict[str, Any]) -> list[str]:  # noqa: C901 — 필드 합치는 평면 흐름
-    """UserHealthInfo 정적 프로필 직렬화."""
+def _format_profile_block(profile: dict[str, Any]) -> list[str]:  # noqa: C901 — flat flow of field concatenation
+    """Serializes the UserHealthInfo static profile."""
     lines: list[str] = []
     h = profile.get("height_cm")
     w = profile.get("weight_kg")
@@ -1113,7 +1117,7 @@ def _format_profile_block(profile: dict[str, Any]) -> list[str]:  # noqa: C901 �
     if profile.get("current_smoker") == 1:
         lines.append("- 흡연자")
     alcohol_freq = profile.get("alcohol_freq_y")
-    # BD1_11: 1=거의매일 … 7=전혀안함, -1=모름 → 사람이 읽을 표현으로 변환(raw 코드 노출 금지)
+    # BD1_11: 1=almost every day … 7=never, -1=unknown → converted to human-readable phrasing (never expose the raw code)
     if alcohol_freq is not None and alcohol_freq not in (7, -1):
         if 1 <= alcohol_freq <= 3:
             lines.append("- 음주: 잦음(주 1회 이상)")
@@ -1138,7 +1142,7 @@ def _format_profile_block(profile: dict[str, Any]) -> list[str]:  # noqa: C901 �
 
 
 def _format_records_block(records: dict[str, dict[str, Any]]) -> list[str]:
-    """HealthRecord type 별 최근 측정값 직렬화."""
+    """Serializes the latest measurement per HealthRecord type."""
     lines: list[str] = []
     for rt, rec in records.items():
         v = rec["primary_value"]
@@ -1153,7 +1157,7 @@ def _format_records_block(records: dict[str, dict[str, Any]]) -> list[str]:
 
 
 def _format_risks_block(risks: dict[str, dict[str, Any]]) -> list[str]:
-    """DiseaseRisk 질환별 최근 위험도 직렬화."""
+    """Serializes the latest DiseaseRisk per disease."""
     return [
         f"- 최근 {dt} 위험도: {r['risk_level']} (점수 {r['risk_score']:.1f}, {r['calculated_at'][:10]})"
         for dt, r in risks.items()
@@ -1161,10 +1165,11 @@ def _format_risks_block(risks: dict[str, dict[str, Any]]) -> list[str]:
 
 
 def _format_health_snapshot(snap: dict[str, Any] | None) -> str:
-    """ChatState.health_data 를 LLM 컨텍스트용 텍스트 블록으로 직렬화.
+    """Serializes ChatState.health_data into a text block for the LLM context.
 
-    진단·단정 표현 없이 raw 수치와 정적 프로필만 노출. 진료지침과 대조한 "경향" 표현은
-    system prompt 가 강제한다. 필드별 분리 헬퍼(_format_*_block)로 구성 (L-1).
+    Exposes only raw numbers and the static profile — no diagnostic or assertive phrasing. The
+    "tendency" framing that contrasts against clinical guidelines is enforced by the system prompt.
+    Organized into per-field helper functions (_format_*_block) (L-1).
     """
     if not snap:
         return ""
@@ -1179,9 +1184,9 @@ def _format_health_snapshot(snap: dict[str, Any] | None) -> str:
 async def generate_node(state: ChatState) -> dict[str, Any]:
     intent: IntentLiteral = state.get("intent", "general")  # type: ignore[assignment]
     docs = state.get("retrieved_docs", [])
-    # H-5: 빈 컨텍스트로 LLM 호출하면 hallucination + 무의미 토큰 비용. evaluator R1
-    # (retrieval_problem) 이 다음 노드에서 라우팅을 잡아주므로 빈 draft 만 반환.
-    # 단, service_guide 는 개인정보 질문 등 컨텍스트 없이 시스템 프롬프트 규칙만으로 답하는 경우가 있음.
+    # H-5: calling the LLM with empty context risks hallucination plus wasted token cost. evaluator R1
+    # (retrieval_problem) handles routing in the next node, so just return an empty draft.
+    # Exception: service_guide sometimes answers purely from system-prompt rules with no context, e.g. personal-info questions.
     if not docs and intent != "service_guide":
         _logger.info("generate skip — retrieved_docs 비어있음 (evaluator R1 위임)")
         return {"draft_answer": ""}
@@ -1230,8 +1235,8 @@ async def generate_node(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드: evaluate (2-stage) — 의료 가드 다층 구조는 _shared.medical_evaluator 로 추출됨.
-# 본 노드는 ChatState → EvalInput 변환 + 결과 → ChatState 업데이트만 담당.
+# Node: evaluate (2-stage) — the layered medical-guard structure has been extracted into _shared.medical_evaluator.
+# This node is only responsible for the ChatState → EvalInput conversion and the result → ChatState update.
 # ─────────────────────────────────────────────
 async def evaluate_node(state: ChatState) -> dict[str, Any]:
     intent: IntentLiteral = state.get("intent", "general")  # type: ignore[assignment]
@@ -1267,21 +1272,21 @@ def decide_after_evaluate(
     eval_result: EvalResultLiteral = state.get("eval_result", "pass")  # type: ignore[assignment]
     revision_count = int(state.get("eval_revision_count", 0))
 
-    # 케이스 1: 통과
+    # Case 1: pass
     if eval_result == "pass":
         return "final_ok"
-    # 케이스 4: 카운트 상한 → fallback
+    # Case 4: revision-count cap reached → fallback
     if revision_count >= MAX_REVISIONS:
         return "final_fallback"
-    # 케이스 2: 답변 생성만 문제 → 같은 컨텍스트로 재생성
+    # Case 2: only the generated answer is problematic → regenerate with the same context
     if eval_result == "generation_problem":
         return "generate"
-    # 케이스 3: 검색이 잘못됨 → 쿼리 재작성 후 재검색
+    # Case 3: retrieval was wrong → rewrite the query and re-retrieve
     return "rewrite_query"
 
 
 # ─────────────────────────────────────────────
-# 노드: rewrite_query
+# Node: rewrite_query
 # ─────────────────────────────────────────────
 _REWRITE_PROMPT = """당신은 한국어 의료/서비스 RAG 검색 쿼리 재작성기입니다.
 
@@ -1325,7 +1330,7 @@ async def rewrite_query_node(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 노드: final_ok / final_fallback
+# Nodes: final_ok / final_fallback
 # ─────────────────────────────────────────────
 def _disclaimer_for(intent: IntentLiteral) -> str:
     if intent == "service_guide":
@@ -1336,10 +1341,10 @@ def _disclaimer_for(intent: IntentLiteral) -> str:
 
 
 def _confidence_for(docs: list[RetrievedChunk], revision_count: int) -> float:
-    """검색 결과 강도와 재시도 횟수로 거친 신뢰도.
+    """Rough confidence score derived from retrieval strength and the number of retries.
 
-    top-3 청크의 dense_similarity 평균 (Dense 미스 시 0 으로 간주) 을 베이스로 사용.
-    1위만 보면 Sparse-only hit 케이스에서 일률적인 0.4 가 나오는 문제를 완화 (L-3).
+    Uses the average dense_similarity of the top-3 chunks (treated as 0 on a dense miss) as the base.
+    Looking only at rank 1 would produce a flat 0.4 for sparse-only hits; averaging the top 3 mitigates that (L-3).
     """
     if not docs:
         return 0.2
@@ -1377,11 +1382,11 @@ async def final_fallback(state: ChatState) -> dict[str, Any]:
 
 
 # ─────────────────────────────────────────────
-# 그래프 컴파일 (프로세스 1회)
+# Graph compilation (once per process)
 # ─────────────────────────────────────────────
 def _build_graph() -> Any:
     g: StateGraph[ChatState] = StateGraph(ChatState)
-    # 각 노드를 _timed_node 로 감싸 노드 소요 시간을 INFO 로그로 가시화 (디버깅·튜닝용).
+    # Wraps each node with _timed_node so per-node elapsed time is visible in INFO logs (for debugging/tuning).
     g.add_node("classify_intent", _timed_node(classify_intent))
     g.add_node("final_greeting", _timed_node(final_greeting))
     g.add_node("fetch_health_data", _timed_node(fetch_health_data))
@@ -1435,21 +1440,21 @@ def _build_graph() -> Any:
     return g.compile()
 
 
-# 모듈 임포트 시점에 미리 빌드 — 첫 요청 콜드스타트 방지.
-# 서버 기동 시 그래프가 초기화되어 첫 질문도 빠르게 응답 가능.
+# Built eagerly at module-import time — prevents cold start on the first request.
+# The graph is initialized when the server boots, so even the first question gets a fast response.
 _compiled_graph: Any = _build_graph()
 
 
-def ChatRAGGraph() -> Any:  # noqa: N802 — API 계약 문서 명칭 보존
-    """컴파일된 그래프 (eager singleton)."""
+def ChatRAGGraph() -> Any:  # noqa: N802 — preserves the naming used in the API contract doc
+    """The compiled graph (eager singleton)."""
     return _compiled_graph
 
 
 # ─────────────────────────────────────────────
-# 공개 진입점용 공통 헬퍼 (run_chat_rag / run_chat_rag_stream 공유)
+# Shared helpers for the public entry points (used by both run_chat_rag / run_chat_rag_stream)
 # ─────────────────────────────────────────────
 def _build_initial_state(question: str, user_id: Any, thread_id: str) -> ChatState:
-    """그래프 초기 state 구성 — 동기/스트리밍 진입점이 공유."""
+    """Builds the graph's initial state — shared by the sync and streaming entry points."""
     return {
         "user_id": user_id,
         "thread_id": thread_id,
@@ -1459,7 +1464,7 @@ def _build_initial_state(question: str, user_id: Any, thread_id: str) -> ChatSta
 
 
 def _state_to_result(final_state: ChatState) -> ChatRAGResult:
-    """누적된 최종 ChatState → ChatRAGResult 매핑 (run_chat_rag 와 동일 규칙)."""
+    """Maps the accumulated final ChatState → ChatRAGResult (same mapping rules as run_chat_rag)."""
     intent: IntentLiteral = final_state.get("intent", "general")  # type: ignore[assignment]
     return ChatRAGResult(
         answer=final_state.get("final_answer", FALLBACK_MESSAGE),
@@ -1477,9 +1482,9 @@ def _state_to_result(final_state: ChatState) -> ChatRAGResult:
     )
 
 
-# 그래프 노드명 → 사용자에게 보여줄 진행 단계 문구 (백엔드가 canonical 소유).
-# 종료 노드(final_*) 는 의도적으로 매핑에서 제외 — 스트리밍은 token/done 으로 전이한다.
-# 매핑에 없는 노드는 stage 미발행(스킵).
+# Graph node name → progress-stage text shown to the user (the backend owns this mapping as canonical).
+# Terminal nodes (final_*) are deliberately excluded from the mapping — streaming transitions to token/done instead.
+# Nodes not in the mapping emit no stage event (skipped).
 STAGE_LABELS: dict[str, str] = {
     "classify_intent": "질문을 분석하고 있어요...",
     "fetch_health_data": "건강 정보를 확인하고 있어요...",
@@ -1491,14 +1496,14 @@ STAGE_LABELS: dict[str, str] = {
 
 
 # ─────────────────────────────────────────────
-# 공개 진입점 — ChatbotRAG.answer() 가 호출
+# Public entry point — called by ChatbotRAG.answer()
 # ─────────────────────────────────────────────
 async def run_chat_rag(
     question: str,
     user_id: Any,
     thread_id: str,
 ) -> ChatRAGResult:
-    """ChatRAGGraph 1회 실행 → ChatRAGResult."""
+    """Runs ChatRAGGraph once → ChatRAGResult."""
     if not question.strip():
         return ChatRAGResult(
             answer=FALLBACK_MESSAGE,
@@ -1511,7 +1516,7 @@ async def run_chat_rag(
 
     try:
         final_state: ChatState = await graph.ainvoke(initial)
-    except Exception as e:  # noqa: BLE001 — 그래프 자체 예외는 안전 fallback
+    except Exception as e:  # noqa: BLE001 — graph-level exceptions fall back safely
         _logger.error("ChatRAGGraph 실행 실패: %s", _safe_err_repr(e))
         return ChatRAGResult(
             answer=FALLBACK_MESSAGE,
@@ -1523,27 +1528,28 @@ async def run_chat_rag(
 
 
 # ─────────────────────────────────────────────
-# 스트리밍 진입점 — ChatbotConversationService.handle_message_stream() 이 소비
+# Streaming entry point — consumed by ChatbotConversationService.handle_message_stream()
 # ─────────────────────────────────────────────
-# yield 이벤트 형태:
-#   ("stage", <node_name: str>)  — 그래프 노드 진입 시점 (진행 중 의미). 라우터/서비스가
-#                                  STAGE_LABELS 로 한국어 라벨 매핑.
-#   ("result", ChatRAGResult)    — 마지막 1회. 그래프 완료(또는 fallback) 후 최종 결과.
+# Shape of the yielded events:
+#   ("stage", <node_name: str>)  — fired on graph-node entry (means "in progress"). The router/service
+#                                  maps this to a Korean label via STAGE_LABELS.
+#   ("result", ChatRAGResult)    — exactly once, last. The final result after the graph completes (or falls back).
 async def run_chat_rag_stream(
     question: str,
     user_id: Any,
     thread_id: str,
 ) -> AsyncIterator[tuple[str, Any]]:
-    """ChatRAGGraph 를 스트리밍 실행하며 단계 이벤트를 yield, 마지막에 최종 결과 yield.
+    """Runs ChatRAGGraph in streaming mode, yielding stage events and finally the final result.
 
-    스트리밍 방식: `astream_events(version="v2")` 의 `on_chain_start` 이벤트에서
-    노드명이 우리 노드셋에 속할 때 ("stage", node) 를 발행한다. on_chain_start 는 노드
-    **진입** 시점이므로 "지금 ~하고 있어요" 진행 의미와 정확히 맞는다 (노드 완료 delta 인
-    stream_mode="updates" 보다 의미가 자연스러움). 최종 ChatRAGResult 는 루트 그래프 실행
-    (parent_ids == []) 의 on_chain_end 출력(누적 state) 에서 run_chat_rag 와 동일 매핑으로 구성.
+    Streaming approach: emits ("stage", node) whenever an `on_chain_start` event from
+    `astream_events(version="v2")` has a node name in our node set. on_chain_start fires on node
+    **entry**, which matches the "currently doing X" progress semantics exactly (more natural than
+    stream_mode="updates", which reflects node-completion deltas). The final ChatRAGResult is built,
+    using the same mapping as run_chat_rag, from the on_chain_end output (accumulated state) of the
+    root graph run (identified by parent_ids == []).
 
-    빈 질문/그래프 예외 시 run_chat_rag 와 동일한 fallback 결과를 ("result", ...) 로 yield
-    (stage 없이). 호출 측은 항상 정확히 1개의 ("result", ...) 를 마지막에 받는다.
+    On an empty question or a graph exception, yields the same fallback result as run_chat_rag via
+    ("result", ...) (with no stage event). Callers always receive exactly one ("result", ...) at the end.
     """
     if not question.strip():
         yield (
@@ -1561,20 +1567,20 @@ async def run_chat_rag_stream(
     try:
         async for ev in graph.astream_events(initial, version="v2"):
             event_type = ev["event"]
-            # 루트 그래프 실행 식별 — parent_ids 가 빈 리스트인 on_chain_start 가 최상위.
+            # Identifies the root graph run — the top-level on_chain_start has an empty parent_ids list.
             if event_type == "on_chain_start" and ev.get("parent_ids") == []:
                 root_run_id = ev["run_id"]
                 continue
-            # 노드 진입 → stage 발행 (STAGE_LABELS 에 있는 노드만; 종료 노드는 스킵).
+            # Node entry → emit a stage event (only for nodes in STAGE_LABELS; terminal nodes are skipped).
             if event_type == "on_chain_start" and ev["name"] in STAGE_LABELS:
                 yield ("stage", ev["name"])
                 continue
-            # 루트 그래프 종료 → 누적 최종 state 확보.
+            # Root graph finished → capture the accumulated final state.
             if event_type == "on_chain_end" and ev["run_id"] == root_run_id:
                 output = ev["data"].get("output")
                 if isinstance(output, dict):
                     final_state = output  # type: ignore[assignment]
-    except Exception as e:  # noqa: BLE001 — 그래프 자체 예외는 안전 fallback
+    except Exception as e:  # noqa: BLE001 — graph-level exceptions fall back safely
         _logger.error("ChatRAGGraph 스트리밍 실행 실패: %s", _safe_err_repr(e))
         yield (
             "result",
@@ -1583,7 +1589,7 @@ async def run_chat_rag_stream(
         return
 
     if final_state is None:
-        # on_chain_end 를 못 잡은 비정상 케이스 — fallback.
+        # Abnormal case where on_chain_end was never captured — fall back.
         _logger.error("ChatRAGGraph 스트리밍: 최종 state 미확보, fallback")
         yield (
             "result",
