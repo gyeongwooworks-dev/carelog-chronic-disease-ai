@@ -100,7 +100,7 @@ Chronic disease is **closely tied to lifestyle habits** — diet, exercise, slee
 
 The RAG chatbot (stage 1) and the risk-level recommendation (stage 2) are both implemented as LangGraph state graphs, sharing a common medical guard (`R1–R5` rules + LLM 6-criteria evaluation).
 
-![LangGraph Orchestration](assets/langgraph.png)
+<img width="1504" height="811" alt="LangGraph Workflow" src="https://github.com/user-attachments/assets/27d09c16-b506-403a-866a-627d9ca6cb72" /> 
 
 ---
 
